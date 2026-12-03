@@ -24,6 +24,7 @@ import dev.lavalink.youtube.clients.WebEmbedded;
 import dev.lavalink.youtube.clients.skeleton.Client;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.zinn.model.LyricWindow;
 
 import javax.sound.sampled.LineUnavailableException;
 import java.nio.file.Files;
@@ -543,6 +544,15 @@ public class MusicPlayerManager {
         return lastSearchSource;
     }
 
+    public String getThemeId() {
+        return settings.getThemeId();
+    }
+
+    public void setThemeId(String themeId) {
+        settings.setThemeId(themeId);
+        settings.save();
+    }
+
     public boolean isLastErrorLoginBlock() {
         return lastErrorLoginBlock;
     }
@@ -675,6 +685,17 @@ public class MusicPlayerManager {
     public String getCurrentLyric() {
         if (currentTrack == null) return null;
         return lyricSynchronizer.getLyricAtTime(currentTrack.getPosition());
+    }
+
+    /**
+     * Ventana de letras alrededor de la posición actual para la vista
+     * multi-línea del reproductor.
+     */
+    public LyricWindow getCurrentLyricWindow(int contextRadius) {
+        if (currentTrack == null) {
+            return LyricWindow.empty();
+        }
+        return lyricSynchronizer.getLyricWindow(currentTrack.getPosition(), contextRadius);
     }
 
     public long getLyricOffsetMs() {

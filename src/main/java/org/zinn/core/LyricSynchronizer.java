@@ -3,11 +3,14 @@ package org.zinn.core;
 import org.zinn.api.LrcLibClient;
 import org.zinn.api.LrcLibResult;
 import org.zinn.model.LyricParser;
+import org.zinn.model.LyricWindow;
 import org.zinn.model.TrackMetadata;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.NavigableMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
@@ -94,6 +97,57 @@ public class LyricSynchronizer {
         long effectivePosition = Math.max(0L, positionInMilliseconds + offsetMs);
         var entry = lyrics.floorEntry(effectivePosition);
         return entry != null ? entry.getValue() : "~~~";
+    }
+
+    /**
+     * Ventana multi-línea alrededor de la posición actual. Aplica el mismo
+     * desfase que {@link #getLyricAtTime(long)} y devuelve hasta
+     * {@code contextRadius} líneas anteriores y siguientes. Si la posición aún
+     * no alcanza la primera línea, {@code currentLine} es {@code null} y
+     * {@code nextLines} contiene las primeras líneas que vienen.
+     */
+    public LyricWindow getLyricWindow(long positionInMilliseconds, int contextRadius) {
+        if (status != LyricStatus.SYNCHRONIZED) {
+            return LyricWindow.empty();
+        }
+        NavigableMap<Long, String> snapshot = lyrics;
+        if (snapshot == null || snapshot.isEmpty()) {
+            return LyricWindow.empty();
+        }
+
+        // Acotar el radio al tamaño real evita reservas absurdas si llega un
+        // valor muy grande desde una vista personalizada.
+        int radius = Math.max(0, Math.min(contextRadius, snapshot.size()));
+        long effectivePosition = Math.max(0L, positionInMilliseconds + offsetMs);
+        var current = snapshot.floorEntry(effectivePosition);
+
+        if (current == null) {
+            // Todavía no empieza la primera línea: se anticipan las próximas.
+            List<String> upcoming = new ArrayList<>(radius);
+            var next = snapshot.firstEntry();
+            while (next != null && upcoming.size() < radius) {
+                upcoming.add(next.getValue());
+                next = snapshot.higherEntry(next.getKey());
+            }
+            return new LyricWindow(List.of(), null, upcoming);
+        }
+
+        List<String> previous = new ArrayList<>(radius);
+        var lower = snapshot.lowerEntry(current.getKey());
+        while (lower != null && previous.size() < radius) {
+            previous.add(lower.getValue());
+            lower = snapshot.lowerEntry(lower.getKey());
+        }
+        Collections.reverse(previous);
+
+        List<String> next = new ArrayList<>(radius);
+        var higher = snapshot.higherEntry(current.getKey());
+        while (higher != null && next.size() < radius) {
+            next.add(higher.getValue());
+            higher = snapshot.higherEntry(higher.getKey());
+        }
+
+        return new LyricWindow(previous, current.getValue(), next);
     }
 
     public long getOffsetMs() {

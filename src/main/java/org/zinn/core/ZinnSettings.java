@@ -8,7 +8,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Properties;
+import java.util.Set;
 
 /**
  * Ajustes locales persistidos en zinn-settings.properties.
@@ -21,11 +23,21 @@ public final class ZinnSettings {
     public static final String FILE_NAME = "zinn-settings.properties";
     public static final String SOURCE_KEY = "search.source";
     public static final String LOCAL_DIR_KEY = "local.music.dir";
+    public static final String THEME_KEY = "ui.theme";
+
+    /** Identificadores de los temas integrados en {@code org.zinn.ui.ThemePalette}. */
+    public static final String THEME_MEDIANOCHE = "medianoche";
+    public static final String THEME_CLASICO = "clasico";
+    public static final String THEME_OCEANO = "oceano";
+    public static final String DEFAULT_THEME_ID = THEME_MEDIANOCHE;
+    public static final Set<String> KNOWN_THEME_IDS =
+            Set.of(THEME_MEDIANOCHE, THEME_CLASICO, THEME_OCEANO);
 
     private final Path path;
     private final Properties properties = new Properties();
     private SearchSource defaultSearchSource = SearchSource.YOUTUBE_MUSIC;
     private Path localMusicDir;
+    private String themeId = DEFAULT_THEME_ID;
 
     private ZinnSettings(Path path) {
         this.path = path;
@@ -41,6 +53,7 @@ public final class ZinnSettings {
         try (var reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
             settings.properties.load(reader);
             settings.defaultSearchSource = parseSource(settings.properties.getProperty(SOURCE_KEY));
+            settings.themeId = parseThemeId(settings.properties.getProperty(THEME_KEY));
             if (settings.properties.containsKey(LOCAL_DIR_KEY)) {
                 settings.localMusicDir = parsePath(settings.properties.getProperty(LOCAL_DIR_KEY));
             } else {
@@ -83,12 +96,21 @@ public final class ZinnSettings {
         this.localMusicDir = directory == null ? null : directory.toAbsolutePath().normalize();
     }
 
+    public String getThemeId() {
+        return themeId;
+    }
+
+    public void setThemeId(String themeId) {
+        this.themeId = parseThemeId(themeId);
+    }
+
     public void save() {
         if (path == null) {
             return;
         }
 
         properties.setProperty(SOURCE_KEY, serializeSource(defaultSearchSource));
+        properties.setProperty(THEME_KEY, themeId);
         if (localMusicDir != null) {
             // Se guardan con barras normales: el archivo queda legible y portable,
             // y Path.of las acepta igualmente en Windows.
@@ -105,11 +127,23 @@ public final class ZinnSettings {
         }
     }
 
+    /**
+     * Normaliza el tema guardado. Un valor ausente o desconocido cae siempre a
+     * {@code medianoche}, igual que haría {@code ThemePalette.byId}.
+     */
+    public static String parseThemeId(String value) {
+        if (value == null || value.isBlank()) {
+            return DEFAULT_THEME_ID;
+        }
+        String normalized = value.trim().toLowerCase(Locale.ROOT).replace('_', '-');
+        return KNOWN_THEME_IDS.contains(normalized) ? normalized : DEFAULT_THEME_ID;
+    }
+
     static SearchSource parseSource(String value) {
         if (value == null || value.isBlank()) {
             return SearchSource.YOUTUBE_MUSIC;
         }
-        String normalized = value.trim().toLowerCase(java.util.Locale.ROOT);
+        String normalized = value.trim().toLowerCase(Locale.ROOT);
         return switch (normalized) {
             // "youtube" era el valor predeterminado de versiones anteriores; se migra
             // a YouTube Music. La elección explícita de videos se guarda como
