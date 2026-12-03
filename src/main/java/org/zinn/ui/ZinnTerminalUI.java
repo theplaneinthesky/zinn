@@ -15,6 +15,7 @@ import org.zinn.core.LyricSynchronizer.LyricStatus;
 import org.zinn.core.MusicPlayerManager;
 import org.zinn.core.MusicPlayerManager.OauthFlowResult;
 import org.zinn.core.SearchSource;
+import org.zinn.model.LyricWindow;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -29,32 +30,79 @@ public class ZinnTerminalUI {
 
     private static final Logger log = LoggerFactory.getLogger(ZinnTerminalUI.class);
     private static final int ESC = 27;
+    private static final int CTRL_C = 3;
+    private static final int CTRL_D = 4;
     private static final int ESCAPE_SEQUENCE_TIMEOUT_MS = 100;
     private static final int LOCAL_PAGE_SIZE = 15;
+    private static final int DEFAULT_TERMINAL_WIDTH = 80;
+    private static final String ENTER_ALTERNATE_SCREEN = "\033[?1049h\033[H\033[2J";
+    private static final String LEAVE_ALTERNATE_SCREEN = "\033[H\033[?25h\033[?1049l";
+    private static final String HOME_AND_CLEAR = "\033[H\033[2J";
+    private static final String HOME = "\033[H";
+    private static final String ERASE_TO_END = "\033[J";
+    private static final String ERASE_LINE = "\033[K";
+    private static final String LINE_BREAK = "\r\n";
+    private static final String HIDE_CURSOR = "\033[?25l";
+    private static final String SHOW_CURSOR = "\033[?25h";
 
     private Terminal terminal;
     private LineReader lineReader;
-    private boolean running = true;
+    private volatile boolean running = true;
     private final MusicPlayerManager playerManager;
+    private final StringBuilder frameBuffer = new StringBuilder();
+    private boolean frameActive;
+    private volatile boolean inAlternateScreen;
+    private volatile Attributes rawModeSnapshot;
+    private ThemePalette theme;
 
     public ZinnTerminalUI(MusicPlayerManager playerManager) {
         this.playerManager = playerManager;
+        this.theme = resolveTheme();
+        Terminal built = null;
         try {
-            this.terminal = TerminalBuilder.builder()
+            built = TerminalBuilder.builder()
                     .system(true)
                     .encoding(StandardCharsets.UTF_8)
-                    .build();
-            DefaultParser parser = new DefaultParser();
-            // En Windows las rutas usan '\'; desactivar escapes evita que JLine los elimine.
-            parser.setEscapeChars(new char[0]);
-            parser.setQuoteChars(new char[0]);
-            this.lineReader = LineReaderBuilder.builder()
-                    .terminal(terminal)
-                    .parser(parser)
                     .build();
         } catch (IOException e) {
             System.err.println("Error al inicializar JLine: " + e.getMessage());
         }
+        this.terminal = built;
+        this.lineReader = buildLineReader(built);
+    }
+
+    /**
+     * Constructor pensado para pruebas automatizadas con una terminal simulada
+     * (por ejemplo, una {@code DumbTerminal}).
+     */
+    ZinnTerminalUI(MusicPlayerManager playerManager, Terminal terminal) {
+        this.playerManager = playerManager;
+        this.terminal = terminal;
+        this.lineReader = buildLineReader(terminal);
+        this.theme = resolveTheme();
+    }
+
+    private ThemePalette resolveTheme() {
+        String themeId = playerManager != null ? playerManager.getThemeId() : null;
+        return ThemePalette.byId(themeId);
+    }
+
+    private void reloadTheme() {
+        this.theme = resolveTheme();
+    }
+
+    private static LineReader buildLineReader(Terminal terminal) {
+        if (terminal == null) {
+            return null;
+        }
+        DefaultParser parser = new DefaultParser();
+        // En Windows las rutas usan '\'; desactivar escapes evita que JLine los elimine.
+        parser.setEscapeChars(new char[0]);
+        parser.setQuoteChars(new char[0]);
+        return LineReaderBuilder.builder()
+                .terminal(terminal)
+                .parser(parser)
+                .build();
     }
 
     public void start() {
@@ -63,75 +111,104 @@ public class ZinnTerminalUI {
             return;
         }
 
-        while (running) {
-            clearScreen();
-            printHeader();
-            printLine("  Fuente actual: " + sourceLabel(playerManager.getDefaultSearchSource()));
-            if (playerManager.getDefaultSearchSource() != SearchSource.LOCAL) {
-                printLine("  Tip: escribe 'local <canción>' para buscar en tu carpeta local (o 'local' para listar).");
-            }
-            printLine("");
+        Thread shutdownHook = new Thread(this::restoreTerminalState, "zinn-terminal-restore");
+        Runtime.getRuntime().addShutdownHook(shutdownHook);
+        Terminal.SignalHandler previousIntHandler = installInterruptHandler();
+        boolean farewell = false;
 
-            String promptText = playerManager.getDefaultSearchSource() == SearchSource.LOCAL
-                    ? "🎵 Buscar en música local (Enter='*' / 'ajustes' / 'exit'): "
-                    : "🎵 Buscar canción ('local' / 'ajustes' / 'exit'): ";
-            String query;
-            try {
-                query = lineReader.readLine(promptText).trim();
-            } catch (EndOfFileException | UserInterruptException e) {
-                running = false;
-                playerManager.stop();
-                break;
-            }
+        try {
+            enterAlternateScreen();
 
-            if (query.equalsIgnoreCase("exit")) {
-                running = false;
-                playerManager.stop();
-                printLine("¡Gracias por usar Zinn Terminal Player!");
-                break;
-            }
+            while (running) {
+                beginFrame(true);
+                printMenuBanner();
+                printMenuCard();
+                printLine("");
+                endFrame();
 
-            if (query.equalsIgnoreCase("ajustes")) {
-                showSettings();
-                continue;
-            }
-
-            if (query.equalsIgnoreCase("local")) {
-                performSearchAndPlay("*", SearchSource.LOCAL);
-                continue;
-            }
-            if (query.toLowerCase(Locale.ROOT).startsWith("local:")
-                    || query.toLowerCase(Locale.ROOT).startsWith("local ")) {
-                String localQuery = query.substring(6).trim();
-                performSearchAndPlay(localQuery.isEmpty() ? "*" : localQuery, SearchSource.LOCAL);
-                continue;
-            }
-
-            if (query.isEmpty()) {
-                if (playerManager.getDefaultSearchSource() == SearchSource.LOCAL) {
-                    performSearchAndPlay("*", SearchSource.LOCAL);
+                String promptText = playerManager.getDefaultSearchSource() == SearchSource.LOCAL
+                        ? "🎵 Buscar en música local (Enter='*' / 'ajustes' / 'exit'): "
+                        : "🎵 Buscar canción ('local' / 'ajustes' / 'exit'): ";
+                String query;
+                try {
+                    query = lineReader.readLine(prompt(promptText)).trim();
+                } catch (EndOfFileException | UserInterruptException e) {
+                    requestShutdown();
+                    break;
                 }
-                continue;
-            }
 
-            performSearchAndPlay(query, playerManager.getDefaultSearchSource());
+                if (query.equalsIgnoreCase("exit")) {
+                    requestShutdown();
+                    farewell = true;
+                    break;
+                }
+
+                if (query.equalsIgnoreCase("ajustes")) {
+                    showSettings();
+                    continue;
+                }
+
+                if (query.equalsIgnoreCase("local")) {
+                    performSearchAndPlay("*", SearchSource.LOCAL);
+                    continue;
+                }
+                if (query.toLowerCase(Locale.ROOT).startsWith("local:")
+                        || query.toLowerCase(Locale.ROOT).startsWith("local ")) {
+                    String localQuery = query.substring(6).trim();
+                    performSearchAndPlay(localQuery.isEmpty() ? "*" : localQuery, SearchSource.LOCAL);
+                    continue;
+                }
+
+                if (query.isEmpty()) {
+                    if (playerManager.getDefaultSearchSource() == SearchSource.LOCAL) {
+                        performSearchAndPlay("*", SearchSource.LOCAL);
+                    }
+                    continue;
+                }
+
+                performSearchAndPlay(query, playerManager.getDefaultSearchSource());
+            }
+        } finally {
+            restoreInterruptHandler(previousIntHandler);
+            try {
+                Runtime.getRuntime().removeShutdownHook(shutdownHook);
+            } catch (IllegalStateException ignored) {
+                // La JVM ya está cerrando: el hook se encarga de restaurar la terminal.
+            }
+            exitAlternateScreen();
+            if (farewell) {
+                printLine("¡Gracias por usar Zinn Terminal Player!");
+            }
+            closeTerminalSafely();
         }
     }
 
     private void showSettings() {
-        clearScreen();
+        reloadTheme();
+        beginFrame(true);
         printHeader();
-        printLine("======================= AJUSTES =======================");
-        printLine("  1) Fuente predeterminada: " + sourceLabel(playerManager.getDefaultSearchSource()));
-        printLine("  2) Iniciar sesión en YouTube (OAuth2): " + oauthStatusLabel());
-        printLine("  3) Carpeta local de música: " + localDirLabel());
-        printLine("  4) Volver al menú principal");
-        printLine("-------------------------------------------------------");
-        printLine("  yt-dlp: " + ytDlpStatusLabel());
-        printLine("=======================================================");
+        BoxRenderer box = currentBox();
+        printLine(box.topBorder("⚙️ AJUSTES"));
+        printLine(box.row(accent("1)") + " Fuente predeterminada: "
+                + highlight(sourceLabel(playerManager.getDefaultSearchSource()))));
+        printLine(box.row(accent("2)") + " Iniciar sesión en YouTube (OAuth2)"));
+        printLine(box.row("   " + highlight(oauthStatusLabel())));
+        printLine(box.row(accent("3)") + " Carpeta local de música"));
+        printLine(box.row("   " + highlight(localDirLabel())));
+        printLine(box.row(accent("4)") + " Tema visual: " + highlight(theme.displayName())));
+        printLine(box.row(accent("5)") + " Volver al menú principal"));
+        printLine(box.sectionDivider("DIAGNÓSTICO"));
+        printLine(box.row(muted("yt-dlp: " + ytDlpStatusLabel())));
+        printLine(box.row(muted("0) Volver")));
+        printLine(box.bottomBorder());
+        printLine("");
+        endFrame();
 
-        String option = readPrompt("👉 Elige una opción: ");
-        if (option == null || option.isEmpty() || "0".equals(option) || "4".equals(option)) {
+        String option = readPrompt(accent("👉 Elige una opción: "));
+        if (!running) {
+            return;
+        }
+        if (option == null || option.isEmpty() || "0".equals(option) || "5".equals(option)) {
             return;
         }
 
@@ -139,6 +216,7 @@ public class ZinnTerminalUI {
             case "1" -> changeSearchSource();
             case "2" -> showOauthLogin();
             case "3" -> changeLocalMusicDir();
+            case "4" -> changeTheme();
             default -> {
                 printLine("⚠️ Opción inválida.");
                 pause(1000);
@@ -146,16 +224,72 @@ public class ZinnTerminalUI {
         }
     }
 
-    private void changeSearchSource() {
+    private void changeTheme() {
+        List<ThemePalette> themes = ThemePalette.availableThemes();
+        beginFrame(true);
+        printHeader();
+        BoxRenderer box = currentBox();
+        printLine(box.topBorder("🎨 TEMA VISUAL"));
+        printLine(box.row(muted("Tema activo: ") + highlight(theme.displayName())));
+        printLine(box.sectionDivider("DISPONIBLES"));
+        for (int index = 0; index < themes.size(); index++) {
+            ThemePalette candidate = themes.get(index);
+            boolean selected = candidate.id().equals(theme.id());
+            String marker = selected ? highlight("● ") : muted("○ ");
+            printLine(box.row(accent("[" + (index + 1) + "]") + " " + marker
+                    + highlight(candidate.displayName()) + " " + muted("(" + candidate.id() + ")")));
+        }
+        printLine(box.row(muted("[0] Cancelar")));
+        printLine(box.bottomBorder());
         printLine("");
-        printLine("  [1] YouTube Music (recomendado)");
-        printLine("  [2] YouTube (videos)");
-        printLine("  [3] YouTube (yt-dlp)" + (playerManager.isYtDlpAvailable() ? "" : "  ⚠️ no disponible"));
-        printLine("  [4] Música local" + (playerManager.isLocalMusicConfigured() ? "" : "  ⚠️ sin carpeta configurada"));
-        printLine("  [5] SoundCloud (experimental)");
-        printLine("  [0] Cancelar");
+        endFrame();
 
-        String choice = readPrompt("👉 Selecciona la fuente: ");
+        String choice = readPrompt(accent("👉 Selecciona el tema: "));
+        if (!running || choice == null || choice.isEmpty() || "0".equals(choice)) {
+            return;
+        }
+
+        int index;
+        try {
+            index = Integer.parseInt(choice.trim());
+        } catch (NumberFormatException e) {
+            index = -1;
+        }
+        if (index < 1 || index > themes.size()) {
+            printLine("⚠️ Opción inválida. No se cambió el tema.");
+            pause(1200);
+            return;
+        }
+
+        ThemePalette selected = themes.get(index - 1);
+        playerManager.setThemeId(selected.id());
+        reloadTheme();
+        printLine("✅ Tema visual: " + selected.displayName() + ".");
+        printLine(muted("   El cambio ya se aplica y queda guardado en " + "zinn-settings.properties."));
+        pause(1800);
+    }
+
+    private void changeSearchSource() {
+        beginFrame(true);
+        printHeader();
+        BoxRenderer box = currentBox();
+        printLine(box.topBorder("🔎 FUENTE DE BÚSQUEDA"));
+        printLine(box.row(accent("[1]") + " " + highlight("YouTube Music") + muted(" (recomendado)")));
+        printLine(box.row(accent("[2]") + " " + highlight("YouTube") + muted(" (videos)")));
+        printLine(box.row(accent("[3]") + " " + highlight("YouTube (yt-dlp)")
+                + (playerManager.isYtDlpAvailable() ? "" : warning("  ⚠️ no disponible"))));
+        printLine(box.row(accent("[4]") + " " + highlight("Música local")
+                + (playerManager.isLocalMusicConfigured() ? "" : warning("  ⚠️ sin carpeta configurada"))));
+        printLine(box.row(accent("[5]") + " " + highlight("SoundCloud") + muted(" (experimental)")));
+        printLine(box.row(muted("[0] Cancelar")));
+        printLine(box.bottomBorder());
+        printLine("");
+        endFrame();
+
+        String choice = readPrompt(accent("👉 Selecciona la fuente: "));
+        if (!running) {
+            return;
+        }
         if (choice == null || choice.isEmpty() || "0".equals(choice)) {
             printLine("↩️ Sin cambios.");
             pause(800);
@@ -214,9 +348,20 @@ public class ZinnTerminalUI {
     }
 
     private void changeLocalMusicDir() {
+        beginFrame(true);
+        printHeader();
+        BoxRenderer box = currentBox();
+        printLine(box.topBorder("📁 CARPETA LOCAL"));
+        printLine(box.row(accent("Carpeta actual: ") + highlight(localDirLabel())));
+        printLine(box.row(muted("Escribe una ruta, '-' para quitarla o Enter para cancelar.")));
+        printLine(box.bottomBorder());
         printLine("");
-        printLine("Carpeta local actual: " + localDirLabel());
-        String input = readPrompt("👉 Ruta de la carpeta de música (Enter para cancelar, '-' para quitarla): ");
+        endFrame();
+
+        String input = readPrompt(accent("👉 Ruta de la carpeta de música (Enter para cancelar, '-' para quitarla): "));
+        if (!running) {
+            return;
+        }
         if (input == null || input.isEmpty()) {
             printLine("↩️ Sin cambios.");
             pause(800);
@@ -267,6 +412,15 @@ public class ZinnTerminalUI {
     }
 
     private void showOauthLogin() {
+        beginFrame(true);
+        printHeader();
+        BoxRenderer box = currentBox();
+        printLine(box.topBorder("🔐 INICIO DE SESIÓN · YOUTUBE (OAUTH2)"));
+        printLine(box.row(accent("Estado actual: ") + highlight(oauthStatusLabel())));
+        printLine(box.bottomBorder());
+        printLine("");
+        endFrame();
+
         if (playerManager.isOauthConfigured()) {
             printLine("✅ Ya hay una sesión de YouTube configurada mediante la variable de entorno.");
             pause(2000);
@@ -310,8 +464,16 @@ public class ZinnTerminalUI {
             return;
         }
 
+        beginFrame(true);
+        printHeader();
+        BoxRenderer searchingBox = currentBox();
+        printLine(searchingBox.topBorder("🔎 BUSCANDO"));
+        printLine(searchingBox.row(accent("Fuente: ") + highlight(sourceLabel(source))));
+        printLine(searchingBox.row(accent("Consulta: ") + highlight("\"" + query + "\"")));
+        printLine(searchingBox.row(muted("Consultando resultados...")));
+        printLine(searchingBox.bottomBorder());
         printLine("");
-        printLine("🔎 Buscando en " + sourceLabel(source) + ": \"" + query + "\"...");
+        endFrame();
 
         List<AudioTrack> results;
         try {
@@ -321,23 +483,41 @@ public class ZinnTerminalUI {
             results = List.of();
         }
 
+        // Ctrl+C puede llegar como señal mientras la búsqueda está en curso.
+        if (!running) {
+            return;
+        }
+
         String notice = playerManager.getLastSearchNotice();
+        beginFrame(true);
+        printHeader();
+        BoxRenderer resultsBox = currentBox();
+        printLine(resultsBox.topBorder("🔎 RESULTADOS · " + sourceLabel(source)));
+        printLine(resultsBox.row(accent("Consulta: ") + highlight("\"" + query + "\"")));
         if (notice != null && !notice.isBlank()) {
-            printLine("ℹ️ " + notice);
+            printLine(resultsBox.row(muted("ℹ️ " + notice)));
         }
 
         if (results.isEmpty()) {
             String searchError = playerManager.getLastSearchError();
-            printLine("❌ " + (searchError != null && !searchError.isBlank()
+            printLine(resultsBox.row(error("❌ " + (searchError != null && !searchError.isBlank()
                     ? searchError
-                    : "No se encontraron resultados o hubo un error al cargar."));
+                    : "No se encontraron resultados o hubo un error al cargar."))));
+            printLine(resultsBox.bottomBorder());
+            printLine("");
+            endFrame();
             handleSearchFailure(query, source);
             return;
         }
 
-        printSearchResults(results);
+        printSearchResults(resultsBox, results);
+        printLine("");
+        endFrame();
         int selectedIndex = promptTrackSelection(results);
         if (selectedIndex < 0) {
+            if (!running) {
+                return;
+            }
             printLine("↩️ Búsqueda cancelada.");
             pause(800);
             return;
@@ -348,6 +528,9 @@ public class ZinnTerminalUI {
         playerManager.playTrack(selectedTrack);
         startPlayerUI();
 
+        if (!running) {
+            return;
+        }
         if (playerManager.getLastPlaybackError() == null) {
             pause(400);
             return;
@@ -364,9 +547,16 @@ public class ZinnTerminalUI {
         int page = 0;
 
         while (true) {
+            beginFrame(true);
+            printHeader();
+            BoxRenderer searchingBox = currentBox();
+            printLine(searchingBox.topBorder("🔎 BUSCANDO · " + sourceLabel(SearchSource.LOCAL)));
+            printLine(searchingBox.row(accent("Consulta: ")
+                    + highlight("\"" + ("*".equals(query) ? "toda la biblioteca" : query) + "\"")));
+            printLine(searchingBox.row(muted("Explorando la carpeta configurada...")));
+            printLine(searchingBox.bottomBorder());
             printLine("");
-            printLine("🔎 Buscando en " + sourceLabel(SearchSource.LOCAL) + ": \""
-                    + ("*".equals(query) ? "toda la biblioteca" : query) + "\"...");
+            endFrame();
 
             List<LocalAudioEntry> entries;
             try {
@@ -376,13 +566,27 @@ public class ZinnTerminalUI {
                 entries = List.of();
             }
 
+            if (!running) {
+                return;
+            }
+
+            beginFrame(true);
+            printHeader();
+            BoxRenderer localBox = currentBox();
+            printLine(localBox.topBorder("🔎 RESULTADOS · " + sourceLabel(SearchSource.LOCAL)));
+            printLine(localBox.row(accent("Consulta: ")
+                    + highlight("\"" + ("*".equals(query) ? "toda la biblioteca" : query) + "\"")));
+
             if (entries.isEmpty()) {
                 String searchError = playerManager.getLastSearchError();
-                printLine("❌ " + (searchError != null && !searchError.isBlank()
+                printLine(localBox.row(error("❌ " + (searchError != null && !searchError.isBlank()
                         ? searchError
-                        : "No se encontraron archivos locales."));
-                String retry = readPrompt("👉 Nuevo filtro local (Enter para volver al menú): ");
-                if (retry == null || retry.isBlank()) {
+                        : "No se encontraron archivos locales."))));
+                printLine(localBox.bottomBorder());
+                printLine("");
+                endFrame();
+                String retry = readPrompt(accent("👉 Nuevo filtro local (Enter para volver al menú): "));
+                if (!running || retry == null || retry.isBlank()) {
                     return;
                 }
                 query = retry.trim();
@@ -394,10 +598,12 @@ public class ZinnTerminalUI {
             if (page >= totalPages) {
                 page = totalPages - 1;
             }
-            printLocalPage(entries, page, totalPages);
+            printLocalPage(localBox, entries, page, totalPages);
+            printLine("");
+            endFrame();
 
-            String selection = readPrompt("👉 Elige el número (1-" + entries.size()
-                    + ") o una opción [N/P/B/0]: ");
+            String selection = readPrompt(accent("👉 Elige el número (1-" + entries.size()
+                    + ") o una opción [N/P/B/0]: "));
             if (selection == null) {
                 return;
             }
@@ -434,6 +640,9 @@ public class ZinnTerminalUI {
                 case "b" -> {
                     String filter = readPrompt(
                             "🔎 Nuevo filtro local (Enter para listar todo, '-' para cancelar): ");
+                    if (!running) {
+                        return;
+                    }
                     if (filter == null || "-".equals(filter.trim())) {
                         continue;
                     }
@@ -475,23 +684,26 @@ public class ZinnTerminalUI {
         }
     }
 
-    private void printLocalPage(List<LocalAudioEntry> entries, int page, int totalPages) {
+    private void printLocalPage(BoxRenderer box, List<LocalAudioEntry> entries, int page, int totalPages) {
         int from = page * LOCAL_PAGE_SIZE;
         int to = Math.min(from + LOCAL_PAGE_SIZE, entries.size());
 
-        printLine("");
-        printLine("========== RESULTADOS LOCALES (" + (from + 1) + "–" + to + " de " + entries.size()
-                + " · Página " + (page + 1) + "/" + totalPages + ") ==========");
+        printLine(box.row(muted((from + 1) + "–" + to + " de " + entries.size()
+                + " · Página " + (page + 1) + "/" + totalPages)));
         for (int i = from; i < to; i++) {
             LocalAudioEntry entry = entries.get(i);
             String artist = entry.displayArtist().isBlank() ? "Desconocido" : entry.displayArtist();
-            printLine(String.format(Locale.ROOT, "  [%d] %s - %s", i + 1, entry.displayTitle(), artist));
+            String left = highlight("[" + (i + 1) + "]") + " "
+                    + highlight(entry.displayTitle()) + " "
+                    + accent("· " + artist);
+            printLine(box.splitRow(left, muted("archivo local")));
         }
-        printLine("--------------------------------------------------------");
-        printLine("  [N]/[+] Página siguiente      [P]/[-] Página anterior");
-        printLine("  [B] Nueva búsqueda / filtrar  [0]/[Q] Cancelar");
-        printLine("========================================================");
-        printLine("");
+        printLine(box.sectionDivider("CONTROLES"));
+        printLine(box.row(accent("[N]/[+]") + muted(" Página siguiente   ")
+                + accent("[P]/[-]") + muted(" Página anterior")));
+        printLine(box.row(accent("[B]") + muted(" Nueva búsqueda / filtrar   ")
+                + accent("[0]/[Q]") + muted(" Cancelar")));
+        printLine(box.bottomBorder());
     }
 
     private void handleSearchFailure(String query, SearchSource source) {
@@ -615,19 +827,31 @@ public class ZinnTerminalUI {
         return input.isEmpty() ? (suggestion == null ? "" : suggestion) : input;
     }
 
-    private String readPrompt(String prompt) {
+    private String readPrompt(String promptText) {
+        endFrame();
         try {
-            return lineReader.readLine(prompt).trim();
-        } catch (EndOfFileException | UserInterruptException e) {
+            return lineReader.readLine(prompt(promptText)).trim();
+        } catch (UserInterruptException e) {
+            // Ctrl+C: no es una cancelación normal, debe terminar la aplicación.
+            requestShutdown();
+            return null;
+        } catch (EndOfFileException e) {
+            requestShutdown();
             return null;
         }
     }
 
     private void pause(long milliseconds) {
-        try {
-            Thread.sleep(milliseconds);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        long remaining = milliseconds;
+        while (remaining > 0 && running) {
+            long slice = Math.min(remaining, 50);
+            try {
+                Thread.sleep(slice);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            remaining -= slice;
         }
     }
 
@@ -644,29 +868,31 @@ public class ZinnTerminalUI {
         };
     }
 
-    private void printSearchResults(List<AudioTrack> results) {
-        printLine("");
-        printLine("================ RESULTADOS DE BÚSQUEDA ================");
+    private void printSearchResults(BoxRenderer box, List<AudioTrack> results) {
         for (int i = 0; i < results.size(); i++) {
             AudioTrack track = results.get(i);
-            printLine(String.format(Locale.ROOT, "  [%d] %s - %s (%s)",
-                    i + 1,
-                    track.getInfo().title,
-                    track.getInfo().author,
-                    formatTime(track.getDuration())));
+            String left = highlight("[" + (i + 1) + "]") + " "
+                    + highlight(track.getInfo().title) + " "
+                    + accent("· " + track.getInfo().author);
+            printLine(box.splitRow(left, accent(formatTime(track.getDuration()))));
         }
-        printLine("  [0] ❌ Cancelar y volver a buscar");
-        printLine("========================================================");
-        printLine("");
+        printLine(box.sectionDivider("CONTROLES"));
+        printLine(box.row(accent("[0]") + muted(" Cancelar y volver a buscar")));
+        printLine(box.bottomBorder());
     }
 
     private int promptTrackSelection(List<AudioTrack> results) {
         while (true) {
             String selection;
             try {
-                selection = lineReader.readLine(
-                        "👉 Elige el número de la canción (0-" + results.size() + "): ").trim();
-            } catch (EndOfFileException | UserInterruptException e) {
+                selection = lineReader.readLine(prompt(
+                        "👉 Elige el número de la canción (0-" + results.size() + "): ")).trim();
+            } catch (UserInterruptException e) {
+                // Ctrl+C: salir de la aplicación, no solo cancelar la búsqueda.
+                requestShutdown();
+                return -1;
+            } catch (EndOfFileException e) {
+                requestShutdown();
                 return -1;
             }
 
@@ -691,15 +917,18 @@ public class ZinnTerminalUI {
     }
 
     private void startPlayerUI() {
+        if (!running) {
+            return;
+        }
         Attributes previousAttributes = terminal.enterRawMode();
+        rawModeSnapshot = previousAttributes;
         NonBlockingReader reader = terminal.reader();
 
         boolean inPlayback = true;
         boolean userStoppedPlayback = false;
 
         try {
-            clearScreen();
-            terminal.writer().print("\033[?25l"); // Ocultar el cursor durante la reproducción
+            terminal.writer().print(HIDE_CURSOR); // Ocultar el cursor durante la reproducción
             terminal.writer().flush();
 
             while (inPlayback && playerManager.isPlaying()) {
@@ -707,52 +936,16 @@ public class ZinnTerminalUI {
                     break;
                 }
 
-                homeCursor();
-                printHeader();
-
-                String title = playerManager.getCurrentTitle();
-                String artist = playerManager.getCurrentArtist();
-                boolean paused = playerManager.isPaused();
-                String progress = formatTime(playerManager.getCurrentPosition()) + " / " + formatTime(playerManager.getTotalDuration());
-
-                printLine("============================================================");
-                printLine("  🎵 REPRODUCIENDO: " + (title != null ? title : "Cargando..."));
-                printLine("  👤 ARTISTA:       " + (artist != null ? artist : "Desconocido"));
-                printLine("  ⏱️  PROGRESO:      [" + progress + "]");
-                printLine("  ESTADO:         " + (paused ? "⏸️ [ PAUSADO ]" : "▶️ [ REPRODUCIENDO ]"));
-                long lyricOffsetMs = playerManager.getLyricOffsetMs();
-                if (lyricOffsetMs != 0L) {
-                    printLine("  🎚️ SINCRONÍA:     " + formatLyricOffset(lyricOffsetMs));
-                }
-                printLine("============================================================");
-                printLine("");
-
-                String currentLyric = playerManager.getCurrentLyric();
-                LyricStatus lyricStatus = playerManager.getLyricStatus();
-                if (lyricStatus == LyricStatus.LOADING) {
-                    printLine("      [ Buscando letras sincronizadas en LRCLIB... ]");
-                } else if (currentLyric == null || currentLyric.isEmpty()) {
-                    if (lyricStatus == LyricStatus.UNSYNCED) {
-                        printLine("      [ Letras encontradas, pero sin sincronizar ]");
-                    } else {
-                        printLine("      [ AVISO: Letras no encontradas en la base de datos ]");
-                    }
-                } else {
-                    printLine("      " + currentLyric.toUpperCase());
-                }
-
-                printLine("");
-                printLine("============================================================");
-                printLine("  [Espacio/P] Play/Pausa | [Flechas] -10s/+10s | [N/>] Siguiente");
-                printLine("  [R/<] Reiniciar        | [-/+] Letra ±0.5s ([0] Reset) | [Q/ESC] Menú");
-                clearBelowCursor();
+                beginFrame(false);
+                renderPlayerFrame();
+                endFrame();
 
                 int key = reader.read(300);
 
                 if (key == -1) { // Fin de la entrada (EOF)
                     inPlayback = false;
                     userStoppedPlayback = true;
-                    playerManager.stop();
+                    requestShutdown();
                     break;
                 }
                 if (key < 0) continue; // Timeout de lectura
@@ -799,6 +992,12 @@ public class ZinnTerminalUI {
                     case '0':
                         playerManager.resetLyricOffset();
                         break;
+                    case CTRL_C:
+                    case CTRL_D:
+                        inPlayback = false;
+                        userStoppedPlayback = true;
+                        requestShutdown();
+                        break;
                     case 'q':
                     case 'Q':
                         inPlayback = false;
@@ -811,7 +1010,9 @@ public class ZinnTerminalUI {
             log.error("Error de lectura en consola", e);
         } finally {
             terminal.setAttributes(previousAttributes);
-            terminal.writer().print("\033[?25h"); // Mostrar el cursor de nuevo
+            rawModeSnapshot = null;
+            // Reset antes de mostrar el cursor: ningún color puede sangrar al prompt.
+            terminal.writer().print(AnsiStyle.RESET + SHOW_CURSOR);
             terminal.writer().flush();
         }
 
@@ -830,10 +1031,11 @@ public class ZinnTerminalUI {
         }
 
         if (playbackError != null && !playbackError.isBlank()) {
-            clearScreen();
+            beginFrame(true);
             printLine("❌ " + playbackError);
             printLine("");
-            try { Thread.sleep(3000); } catch (InterruptedException ignored) {}
+            endFrame();
+            pause(3000);
         }
     }
 
@@ -880,51 +1082,375 @@ public class ZinnTerminalUI {
         }
     }
 
+    /**
+     * Inicia un frame en memoria. Todo lo que se escriba con {@link #printLine(String)}
+     * hasta llamar a {@link #endFrame()} se enviará a la terminal en una sola escritura.
+     * El frame siempre empieza en la primera fila; {@code clearScreen} además limpia
+     * el contenido restante de la pantalla.
+     */
+    private void beginFrame(boolean clearScreen) {
+        frameBuffer.setLength(0);
+        frameActive = true;
+        frameBuffer.append(clearScreen ? HOME_AND_CLEAR : HOME);
+    }
+
+    /** Cierra el frame, borra la cola de la pantalla y lo envía en una única escritura. */
+    private void endFrame() {
+        if (!frameActive) {
+            return;
+        }
+        frameActive = false;
+        // Cerrar el estilo antes de borrar la cola evita que el color se cuele
+        // en la siguiente vista o en el prompt de JLine.
+        frameBuffer.append(AnsiStyle.RESET).append(ERASE_TO_END);
+        writeRaw(frameBuffer.toString());
+        frameBuffer.setLength(0);
+    }
+
     private void printLine(String text) {
+        // Recortar al ancho evita saltos de línea que desalinean el redibujado in-place.
+        String fitted = fitToWidth(text);
+        String line = fitted + ERASE_LINE + LINE_BREAK;
+        if (frameActive) {
+            frameBuffer.append(line);
+            return;
+        }
         if (terminal != null) {
-            // \033[K limpia restos de líneas anteriores y CRLF devuelve el carro en modo raw.
-            terminal.writer().print(text);
-            terminal.writer().print("\033[K\r\n");
+            terminal.writer().print(line);
             terminal.writer().flush();
         } else {
-            System.out.println(text);
+            System.out.println(fitted);
         }
     }
 
-    private void clearScreen() {
+    private void writeRaw(String text) {
         if (terminal != null) {
-            // \033[H lleva el cursor al inicio y \033[2J limpia toda la pantalla
-            terminal.writer().print("\033[H\033[2J");
+            terminal.writer().print(text);
             terminal.writer().flush();
         } else {
-            System.out.print("\033[H\033[2J");
+            System.out.print(text);
             System.out.flush();
         }
     }
 
-    private void homeCursor() {
-        if (terminal != null) {
-            terminal.writer().print("\033[H");
-            terminal.writer().flush();
+    /**
+     * Recorta {@code text} para que quepa en una sola línea de la terminal
+     * actual. Delega en {@link AnsiStyle} para medir columnas ignorando ANSI y
+     * respetar emojis/CJK.
+     */
+    String fitToWidth(String text) {
+        return AnsiStyle.fitToWidth(text, Math.max(1, terminalWidth() - 1));
+    }
+
+    private int displayWidth(String text) {
+        return AnsiStyle.visibleWidth(text);
+    }
+
+    /** Prepara un prompt de JLine: recortado y con el estilo siempre cerrado. */
+    private String prompt(String text) {
+        return AnsiStyle.ensureClosed(fitToWidth(text));
+    }
+
+    private BoxRenderer currentBox() {
+        return BoxRenderer.forTerminalWidth(terminalWidth(), theme);
+    }
+
+    private String styled(String color, String text) {
+        return AnsiStyle.fg(theme, color) + AnsiStyle.ensureClosed(text) + AnsiStyle.RESET;
+    }
+
+    private String accent(String text) {
+        return styled(theme.accent(), text);
+    }
+
+    private String highlight(String text) {
+        return styled(theme.highlight(), text);
+    }
+
+    private String muted(String text) {
+        return styled(theme.textMuted(), text);
+    }
+
+    private String warning(String text) {
+        return styled(theme.warning(), text);
+    }
+
+    private String error(String text) {
+        return styled(theme.error(), text);
+    }
+
+    private String boldHighlight(String text) {
+        return AnsiStyle.fg(theme, theme.highlight()) + AnsiStyle.BOLD
+                + AnsiStyle.ensureClosed(text) + AnsiStyle.RESET;
+    }
+
+    private int terminalWidth() {
+        if (terminal == null) {
+            return DEFAULT_TERMINAL_WIDTH;
+        }
+        try {
+            int width = terminal.getWidth();
+            return width > 0 ? width : DEFAULT_TERMINAL_WIDTH;
+        } catch (RuntimeException e) {
+            return DEFAULT_TERMINAL_WIDTH;
         }
     }
 
-    private void clearBelowCursor() {
-        if (terminal != null) {
-            // Limpia desde la posición actual hasta el final de la pantalla
-            terminal.writer().print("\033[J");
-            terminal.writer().flush();
+    boolean isInteractiveTerminal() {
+        if (terminal == null) {
+            return false;
+        }
+        String type = terminal.getType();
+        return !Terminal.TYPE_DUMB.equals(type) && !Terminal.TYPE_DUMB_COLOR.equals(type);
+    }
+
+    private void enterAlternateScreen() {
+        if (inAlternateScreen || !isInteractiveTerminal()) {
+            return;
+        }
+        inAlternateScreen = true;
+        writeRaw(ENTER_ALTERNATE_SCREEN);
+    }
+
+    private void exitAlternateScreen() {
+        if (!inAlternateScreen) {
+            return;
+        }
+        inAlternateScreen = false;
+        try {
+            writeRaw(LEAVE_ALTERNATE_SCREEN);
+        } catch (RuntimeException e) {
+            log.warn("No se pudo restaurar el buffer alternativo de la terminal", e);
+        }
+    }
+
+    /**
+     * Marca la salida limpia: detiene la reproducción y permite que el bucle
+     * principal (o {@link #startPlayerUI()}) termine y pase por el {@code finally}
+     * que restaura cursor, atributos y buffer alternativo.
+     */
+    private void requestShutdown() {
+        running = false;
+        if (playerManager != null) {
+            try {
+                playerManager.stop();
+            } catch (RuntimeException e) {
+                log.warn("No se pudo detener el reproductor al solicitar la salida", e);
+            }
+        }
+    }
+
+    private Terminal.SignalHandler installInterruptHandler() {
+        if (terminal == null) {
+            return null;
+        }
+        try {
+            return terminal.handle(Terminal.Signal.INT, signal -> requestShutdown());
+        } catch (RuntimeException | LinkageError e) {
+            // Si la plataforma no permite interceptar SIGINT se conserva el
+            // comportamiento por defecto y el shutdown hook seguirá restaurando.
+            log.warn("No se pudo registrar el manejador de Ctrl+C", e);
+            return null;
+        }
+    }
+
+    private void restoreInterruptHandler(Terminal.SignalHandler previousHandler) {
+        if (terminal == null) {
+            return;
+        }
+        Terminal.SignalHandler handler = previousHandler != null
+                ? previousHandler
+                : Terminal.SignalHandler.SIG_DFL;
+        try {
+            terminal.handle(Terminal.Signal.INT, handler);
+        } catch (RuntimeException | LinkageError e) {
+            log.warn("No se pudo restaurar el manejador anterior de Ctrl+C", e);
+        }
+    }
+
+    /**
+     * Restauración de emergencia para el shutdown hook: devuelve los atributos
+     * si la terminal quedó en modo raw y abandona el buffer alternativo.
+     */
+    private void restoreTerminalState() {
+        Attributes snapshot = rawModeSnapshot;
+        if (snapshot != null && terminal != null) {
+            try {
+                terminal.setAttributes(snapshot);
+            } catch (RuntimeException e) {
+                log.warn("No se pudieron restaurar los atributos de la terminal", e);
+            }
+        }
+        exitAlternateScreen();
+    }
+
+    private void closeTerminalSafely() {
+        if (terminal == null) {
+            return;
+        }
+        try {
+            terminal.close();
+        } catch (IOException | RuntimeException e) {
+            log.warn("No se pudo cerrar la terminal correctamente", e);
         }
     }
 
     private void printHeader() {
-        printLine("███████╗██╗███╗   ██╗███╗   ██╗");
-        printLine("╚══███╔╝██║████╗  ██║████╗  ██║");
-        printLine("  ███╔╝ ██║██╔██╗ ██║██╔██╗ ██║");
-        printLine(" ███╔╝  ██║██║╚██╗██║██║╚██╗██║");
-        printLine("███████╗██║██║ ╚████║██║ ╚████║");
-        printLine("╚══════╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═══╝ v1.0");
+        printLine(accent("◆ ZINN") + " " + muted("Terminal Player · v1.0"));
         printLine("");
+    }
+
+    /** Banner ZINN del menú principal, compacto en terminales estrechas. */
+    private void printMenuBanner() {
+        if (terminalWidth() < 52) {
+            printHeader();
+            return;
+        }
+        String art = AnsiStyle.fg(theme, theme.accent());
+        printLine(art + " ███████╗██╗███╗   ██╗███╗   ██╗" + AnsiStyle.RESET);
+        printLine(art + " ╚══███╔╝██║████╗  ██║████╗  ██║" + AnsiStyle.RESET);
+        printLine(art + "   ███╔╝ ██║██╔██╗ ██║██╔██╗ ██║" + AnsiStyle.RESET);
+        printLine(art + "  ███╔╝  ██║██║╚██╗██║██║╚██╗██║" + AnsiStyle.RESET);
+        printLine(art + " ███████╗██║██║ ╚████║██║ ╚████║" + AnsiStyle.RESET);
+        printLine(art + " ╚══════╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═══╝ "
+                + highlight("v1.0") + AnsiStyle.RESET);
+        printLine("");
+    }
+
+    private void printMenuCard() {
+        BoxRenderer box = currentBox();
+        printLine(box.topBorder("🎵 ZINN · REPRODUCTOR"));
+        printLine(box.splitRow(accent("Fuente actual:"),
+                highlight(sourceLabel(playerManager.getDefaultSearchSource()))));
+        printLine(box.splitRow(accent("Tema visual:"), highlight(theme.displayName())));
+        printLine(box.row(""));
+        if (playerManager.getDefaultSearchSource() == SearchSource.LOCAL) {
+            printLine(box.row(muted("Intro vacío lista toda la biblioteca local.")));
+        } else {
+            printLine(box.row(muted("Escribe el nombre de una canción para buscar y reproducir.")));
+            printLine(box.row(muted("Tip: 'local <canción>' busca en tu carpeta local.")));
+        }
+        printLine(box.sectionDivider("ATAJOS"));
+        printLine(box.row(accent("[local]") + muted(" música local   ")
+                + accent("[ajustes]") + muted(" preferencias")));
+        printLine(box.row(accent("[exit]") + muted(" salir de Zinn")));
+        printLine(box.bottomBorder());
+    }
+
+    private void renderPlayerFrame() {
+        BoxRenderer box = currentBox();
+        printHeader();
+        printLine(box.topBorder("🎵 ZINN · REPRODUCTOR"));
+
+        String title = playerManager.getCurrentTitle();
+        String artist = playerManager.getCurrentArtist();
+        boolean paused = playerManager.isPaused();
+        String status = paused ? warning("⏸ PAUSADO") : boldHighlight("▶ REPRODUCIENDO");
+        printLine(box.splitRow(boldHighlight(title != null ? title : "Cargando..."), status));
+
+        long lyricOffsetMs = playerManager.getLyricOffsetMs();
+        String offsetLabel = lyricOffsetMs == 0L
+                ? ""
+                : muted("🎚️ ") + accent(formatLyricOffset(lyricOffsetMs));
+        printLine(box.splitRow(accent("👤 " + (artist != null ? artist : "Desconocido")), offsetLabel));
+        printLine(box.row(""));
+
+        long positionMs = playerManager.getCurrentPosition();
+        long durationMs = playerManager.getTotalDuration();
+        printLine(box.row(BoxRenderer.renderProgressBar(positionMs, durationMs,
+                box.contentWidth(), theme)));
+
+        printLine(box.sectionDivider("LETRAS"));
+        renderLyricRows(box);
+
+        printLine(box.sectionDivider("CONTROLES"));
+        printLine(box.row(accent("[Espacio/P]") + muted(" Pausa  ")
+                + accent("[←/→]") + muted(" ±10s  ")
+                + accent("[R]") + muted(" Reiniciar")));
+        printLine(box.row(accent("[-/+]") + muted(" Letra ±0.5s  ")
+                + accent("[0]") + muted(" Reset  ")
+                + accent("[N]") + muted(" Siguiente")));
+        printLine(box.row(accent("[Q/ESC]") + muted(" Volver al menú")));
+        printLine(box.bottomBorder());
+        printLine("");
+    }
+
+    /** Cinco filas fijas: 2 anteriores, actual destacada y 2 siguientes. */
+    private void renderLyricRows(BoxRenderer box) {
+        LyricStatus status = playerManager.getLyricStatus();
+        if (status == LyricStatus.LOADING) {
+            printLyricMessage(box, "Buscando letras sincronizadas en LRCLIB...");
+            return;
+        }
+        if (status == LyricStatus.UNSYNCED) {
+            printLyricMessage(box, "Letras encontradas, pero sin sincronizar.");
+            return;
+        }
+        if (status == LyricStatus.NOT_FOUND) {
+            printLyricMessage(box, "Letras no encontradas en la base de datos.");
+            return;
+        }
+
+        LyricWindow window = playerManager.getCurrentLyricWindow(2);
+        String[] rows = new String[5];
+        boolean[] active = new boolean[5];
+
+        if (window.hasCurrentLine()) {
+            List<String> previous = window.previousLines();
+            if (previous.size() >= 2) {
+                rows[0] = previous.get(previous.size() - 2);
+            }
+            if (!previous.isEmpty()) {
+                rows[1] = previous.get(previous.size() - 1);
+            }
+            rows[2] = window.currentLine();
+            active[2] = true;
+            List<String> next = window.nextLines();
+            if (!next.isEmpty()) {
+                rows[3] = next.get(0);
+            }
+            if (next.size() >= 2) {
+                rows[4] = next.get(1);
+            }
+        } else {
+            // Antes de la primera línea se anticipan las que vienen.
+            List<String> next = window.nextLines();
+            for (int index = 0; index < rows.length && index < next.size(); index++) {
+                rows[index] = next.get(index);
+                active[index] = index == 0;
+            }
+        }
+
+        if (window.isEmpty() && status != LyricStatus.SYNCHRONIZED) {
+            printLyricMessage(box, "Letras no disponibles.");
+            return;
+        }
+
+        for (int index = 0; index < rows.length; index++) {
+            String line = rows[index];
+            if (line == null || line.isBlank()) {
+                printLine(box.centeredRow(""));
+                continue;
+            }
+            String visible = "~~~".equals(line.trim()) ? "♪" : line.trim();
+            if (active[index]) {
+                printLine(box.centeredRow(accent("› ") + boldHighlight(visible) + accent(" ‹")));
+            } else if (index < 2) {
+                printLine(box.centeredRow(styled(theme.lyricPast(), visible)));
+            } else if (index > 2) {
+                printLine(box.centeredRow(styled(theme.lyricNeighbor(), visible)));
+            } else {
+                printLine(box.centeredRow(muted(visible)));
+            }
+        }
+    }
+
+    private void printLyricMessage(BoxRenderer box, String message) {
+        printLine(box.centeredRow(""));
+        printLine(box.centeredRow(""));
+        printLine(box.centeredRow(muted(message)));
+        printLine(box.centeredRow(""));
+        printLine(box.centeredRow(""));
     }
 
     private String formatLyricOffset(long offsetMs) {
@@ -935,18 +1461,6 @@ public class ZinnTerminalUI {
     }
 
     private String formatTime(long milliseconds) {
-        if (milliseconds <= 0) {
-            return "00:00";
-        }
-
-        long totalSeconds = milliseconds / 1000;
-        long hours = totalSeconds / 3600;
-        long minutes = (totalSeconds % 3600) / 60;
-        long seconds = totalSeconds % 60;
-
-        if (hours > 0) {
-            return String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds);
-        }
-        return String.format(Locale.ROOT, "%02d:%02d", minutes, seconds);
+        return BoxRenderer.formatTime(milliseconds);
     }
 }
