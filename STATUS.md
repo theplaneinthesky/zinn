@@ -9,9 +9,15 @@ Always test first, or provide instructions for testing in a terminal, and only u
 - Runtime logs are written to `zinn.log`, never to the TUI console.
 
 ## Current Milestone
-- **YouTube Music Default & Live Lyric Sync Offset**: use `ytmsearch:` as the default source with automatic YouTube/yt-dlp fallback, and adjust/persist per-track lyric offsets from the playback screen.
+- **Unicode TUI Visual Architecture**: responsive rounded frames, a live progress bar, a 2+1+2 multi-line lyric view, and persistent TrueColor palettes with Medianoche as the default theme.
 
 ## Recently Completed
+- Added `LyricWindow` plus `LyricSynchronizer.getLyricWindow(position, radius)`: it applies the same `max(0, position + offsetMs)`, returns up to `radius` previous/next lines in chronological order, anticipates the upcoming lines before the first timestamp, and leaves `getLyricAtTime` unchanged. `MusicPlayerManager.getCurrentLyricWindow` exposes it to the TUI.
+- New `ThemePalette` with the immutable `medianoche` preset (`#0E2148`, `#483AA0`, `#7965C1`, `#E3D095`), a `clasico` preset that maps semantic tokens to ANSI 16 colors without RGB sequences, and an `oceano` alternative; `byId` falls back to Medianoche and `availableThemes`/`next` drive the selector.
+- New `AnsiStyle` measures visible columns while ignoring CSI sequences, treats emoji/CJK as double-width, and every truncation with `…` closes with `\033[0m`. New `BoxRenderer` renders `╭─╮│╰╯├┤` frames, aligned rows, `splitRow`, and a progress bar that is safe for `durationMs == 0` or `positionMs > durationMs`. Box width is responsive: `min(terminalWidth - 2, 92)`, degrading below 48 columns without wrapping.
+- `ui.theme` is persisted in `zinn-settings.properties` with `medianoche` as the default and fallback for missing or unknown values. `Ajustes` option `4)` opens the theme picker, applies the new palette immediately, saves it, and keeps `5)`/`0` as back.
+- TUI integrated the new design: themed banner and menu card, boxed search results and paginated local browser, boxed settings/OAuth/local-folder screens, and a playback panel with title/artist/status badge, lyric sync indicator, progress bar, five fixed lyric rows (two past, current in bold highlight with `› … ‹`, two upcoming), and boxed controls. Styles are reset at the end of every frame, before JLine prompts, and when leaving playback.
+- Verified with `mvn clean compile`, `mvn clean package`, and a 163-check smoke test: lyric window at start/middle/end, live offset, unsynced/not-found states, ANSI width/truncation with emoji, frame alignment at 60/80/120 columns, progress 0/50/100 % with zero duration, theme fallback, and `ui.theme` save/reload. The manual TUI checklist also passed: Medianoche by default, live progress and 2+1+2 lyrics, sync keys, narrow-window resize, theme change persistence, and no color bleed after exiting.
 - YouTube Music is now the default search source: `SearchSource.YOUTUBE_MUSIC`, `ytmsearch:` routing, and `Music` registered as a search-only client after `Web`/`MWeb`, while playback keeps `Ios -> AndroidVr -> TvHtml5Simply -> WebEmbedded -> Tv`.
 - `ZinnSettings` persists `search.source=youtube-music`, accepts `youtube-music`/`ytmusic`/`ytm`, and migrates the legacy `youtube` value to YouTube Music. An explicit `YouTube (videos)` choice is stored as `youtube-videos` so it still round-trips.
 - `searchYoutubeMusicWithFallback` retries with `ytsearch:`/yt-dlp when `ytmsearch:` returns nothing and sets a Spanish `lastSearchNotice`; login/bot blocks for `YOUTUBE_MUSIC` are treated like `YOUTUBE` in search errors and the TUI fallback flow.
@@ -69,6 +75,7 @@ Always test first, or provide instructions for testing in a terminal, and only u
 - Optional `yt-dlp` engine (search + direct resolution) with automatic fallback when YouTube blocks the integrated client, plus optional browser cookies via environment variable.
 - Local music source: configurable folder, recursive scan with accent-insensitive relevance matching, paginated browsing (15 per page), direct file paths, and filename-derived metadata for LRCLIB.
 - Playback controls: play/pause, ±10 s seek, restart, and stop back to the search menu.
+- Themed Unicode TUI: responsive rounded frames, live progress bar, 2+1+2 lyric context, and selectable Medianoche/Clásico/Océano palettes persisted across restarts.
 - Synchronized lyric display fetched from LRCLIB, with automatic title/channel cleanup (including Spanish noise such as `Videoclip`, `Video Oficial`, `Cover`, `En Directo`, and wrapping quotes) and a scored search fallback for titles that differ slightly.
 - Per-track lyric sync offset (`-`/`[` delay, `+`/`=`/`]` advance, `0` reset) with a live indicator and persistence in the gitignored `zinn-offsets.properties`.
 - Selectable default search source (YouTube Music, YouTube videos, YouTube (yt-dlp), local, SoundCloud) with local persistence, plus a SoundCloud fallback offer when YouTube is blocked.
@@ -76,6 +83,8 @@ Always test first, or provide instructions for testing in a terminal, and only u
 - Runnable fat JAR built by `maven-shade-plugin` with merged service providers.
 
 ## Known Issues / In Progress
+- Theme selection is limited to the three built-in presets; there is no in-app color editor or external theme/asset loader yet, though the semantic `ThemePalette` interface is ready for that phase.
+- `clasico` maps each semantic token to the nearest ANSI 16 color, so its exact look varies with the terminal's configured palette.
 - The paginated local browser, `[B]` re-filtering, and the new lyric status messages were verified at class/manager level but not yet through the interactive TUI.
 - The Spanish title cleanup was verified with metadata tests and a real LRCLIB lookup, but the YouTube result `Mercedes Sosa - Todo Cambia (Videoclip)` still needs the manual TUI check described in `plan.md`.
 - `nextTrack()` only stops playback; there is no playback queue yet.
@@ -87,7 +96,8 @@ Always test first, or provide instructions for testing in a terminal, and only u
 
 ## Next Steps
 1. Implement a real playback queue (`nextTrack()` currently only stops).
-2. Write a clear `README.md` in Spanish for GitHub, including `chcp 65001`, `mvn compile exec:exec`, `yt-dlp`/`ZINN_YTDLP_PATH`, `ZINN_YTDLP_COOKIES_FROM_BROWSER`, `ZINN_YT_REFRESH_TOKEN`, and the lyric offset keys (`-`/`[`, `+`/`=`/`]`, `0`).
-3. Manually verify the older local browser pagination (`N`/`P`/`B`), selecting a track beyond the first 10, and Spanish title cleanup for `(Video Oficial)`, `[Cover]`, or quoted titles in a real terminal.
-4. If SoundCloud playback is still required, approve a Lavalink Lavaplayer version with fMP4/AAC HLS support (or a custom decoder); the current fallback remains YouTube Music + YouTube/yt-dlp.
-5. Optionally add JUnit tests for settings, lyric offset, and the LRC parser; the current checks are temporary smoke tests.
+2. Write a clear `README.md` in Spanish for GitHub, including `chcp 65001`, `mvn compile exec:exec`, `yt-dlp`/`ZINN_YTDLP_PATH`, `ZINN_YTDLP_COOKIES_FROM_BROWSER`, `ZINN_YT_REFRESH_TOKEN`, the lyric offset keys (`-`/`[`, `+`/`=`/`]`, `0`), and the theme picker in `Ajustes`.
+3. Add per-album dynamic colors and external theme/asset loading on top of the semantic `ThemePalette` tokens.
+4. Manually verify the older local browser pagination (`N`/`P`/`B`), selecting a track beyond the first 10, and Spanish title cleanup for `(Video Oficial)`, `[Cover]`, or quoted titles in a real terminal.
+5. If SoundCloud playback is still required, approve a Lavalink Lavaplayer version with fMP4/AAC HLS support (or a custom decoder); the current fallback remains YouTube Music + YouTube/yt-dlp.
+6. Optionally add JUnit tests for settings, lyric offset, the LRC parser, and the ANSI/box utilities; the current checks are temporary smoke tests.
