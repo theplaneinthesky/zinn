@@ -24,17 +24,22 @@ import dev.lavalink.youtube.clients.WebEmbedded;
 import dev.lavalink.youtube.clients.skeleton.Client;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.zinn.api.ArtworkClient;
+import org.zinn.model.ArtworkSnapshot;
 import org.zinn.model.LyricWindow;
 
 import javax.sound.sampled.LineUnavailableException;
+import java.awt.image.BufferedImage;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class MusicPlayerManager {
 
@@ -62,6 +67,9 @@ public class MusicPlayerManager {
     private final AudioPlayer player;
     private final AudioOutput audioOutput;
     private final LyricSynchronizer lyricSynchronizer;
+    private final ArtworkClient artworkClient = new ArtworkClient();
+    private final AtomicLong artworkGeneration = new AtomicLong();
+    private volatile ArtworkSnapshot currentArtwork;
     private AudioTrack currentTrack;
     private volatile String lastSearchError;
     private volatile String lastSearchNotice;
@@ -580,6 +588,33 @@ public class MusicPlayerManager {
         settings.save();
     }
 
+    public boolean isArtworkEnabled() {
+        return settings.isArtworkEnabled();
+    }
+
+    public void setArtworkEnabled(boolean enabled) {
+        settings.setArtworkEnabled(enabled);
+        settings.save();
+    }
+
+    public boolean isDynamicThemeEnabled() {
+        return settings.isDynamicThemeEnabled();
+    }
+
+    public void setDynamicThemeEnabled(boolean enabled) {
+        settings.setDynamicThemeEnabled(enabled);
+        settings.save();
+    }
+
+    public boolean isAmbientBlurEnabled() {
+        return settings.isAmbientBlurEnabled();
+    }
+
+    public void setAmbientBlurEnabled(boolean enabled) {
+        settings.setAmbientBlurEnabled(enabled);
+        settings.save();
+    }
+
     public boolean isLastErrorLoginBlock() {
         return lastErrorLoginBlock;
     }
@@ -644,15 +679,131 @@ public class MusicPlayerManager {
         player.setPaused(false);
         player.playTrack(track);
         lyricSynchronizer.loadLyricsForTrack(track.getInfo().title, track.getInfo().author, track.getDuration() / 1000);
+        loadArtworkFor(track);
     }
 
     public void stop() {
         player.setPaused(false);
         player.stopTrack();
+        audioOutput.flush();
         currentTrack = null;
         lastPlaybackError = null;
         lastErrorLoginBlock = false;
         lyricSynchronizer.clear();
+        artworkGeneration.incrementAndGet();
+        currentArtwork = null;
+    }
+
+    /**
+     * Lanza la descarga de la portada en segundo plano. El contador de
+     * generación descarta respuestas tardías de una pista anterior.
+     */
+    private void loadArtworkFor(AudioTrack track) {
+        long generation = artworkGeneration.incrementAndGet();
+        currentArtwork = null;
+        if (track == null || track.getInfo() == null) {
+            return;
+        }
+        if (!isArtworkEnabled() && !isDynamicThemeEnabled() && !isAmbientBlurEnabled()) {
+            return;
+        }
+        List<String> candidates = resolveArtworkCandidates(track);
+        if (candidates.isEmpty()) {
+            return;
+        }
+        CompletableFuture.runAsync(() -> {
+            for (String candidateUrl : candidates) {
+                BufferedImage image = artworkClient.fetchSquare(candidateUrl);
+                if (generation != artworkGeneration.get()) {
+                    return;
+                }
+                if (image != null) {
+                    currentArtwork = new ArtworkSnapshot(candidateUrl, image);
+                    log.info("Portada cargada para '{}' desde {}", track.getInfo().title, candidateUrl);
+                    return;
+                }
+            }
+            if (generation == artworkGeneration.get()) {
+                currentArtwork = ArtworkSnapshot.empty(candidates.get(0));
+            }
+        }).exceptionally(error -> {
+            log.warn("No se pudo preparar la portada de '{}'", track.getInfo().title, error);
+            return null;
+        });
+    }
+
+    /**
+     * Construye las URLs candidatas de portada para una pista. El cliente Music
+     * de YouTube suele devolver {@code artworkUrl == null}, por lo que se añade
+     * el respaldo directo de miniaturas {@code i.ytimg.com} a partir del ID.
+     */
+    static List<String> resolveArtworkCandidates(AudioTrack track) {
+        if (track == null || track.getInfo() == null) {
+            return List.of();
+        }
+        List<String> urls = new ArrayList<>();
+        String direct = track.getInfo().artworkUrl;
+        if (direct != null && !direct.isBlank()) {
+            urls.add(direct.trim());
+        }
+        String videoId = extractYoutubeVideoId(track);
+        if (videoId != null) {
+            String hq = "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg";
+            String mq = "https://i.ytimg.com/vi/" + videoId + "/mqdefault.jpg";
+            if (!urls.contains(hq)) {
+                urls.add(hq);
+            }
+            if (!urls.contains(mq)) {
+                urls.add(mq);
+            }
+        }
+        return urls;
+    }
+
+    private static String extractYoutubeVideoId(AudioTrack track) {
+        if (track == null || track.getInfo() == null) {
+            return null;
+        }
+        String uri = track.getInfo().uri;
+        String id = track.getInfo().identifier;
+        boolean youtubeUri = uri != null && (uri.contains("youtube.com") || uri.contains("youtu.be"));
+        if (youtubeUri && id != null && id.matches("[A-Za-z0-9_-]{11}")) {
+            return id;
+        }
+        if (uri != null) {
+            int vIndex = uri.indexOf("v=");
+            if (vIndex >= 0 && vIndex + 13 <= uri.length()) {
+                String extracted = uri.substring(vIndex + 2, vIndex + 13);
+                if (extracted.matches("[A-Za-z0-9_-]{11}")) {
+                    return extracted;
+                }
+            }
+            int shortIndex = uri.indexOf("youtu.be/");
+            if (shortIndex >= 0 && shortIndex + 20 <= uri.length()) {
+                String extracted = uri.substring(shortIndex + 9, shortIndex + 20);
+                if (extracted.matches("[A-Za-z0-9_-]{11}")) {
+                    return extracted;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Instantánea de la portada actual, o {@code null} si aún no hay ninguna. */
+    public ArtworkSnapshot getCurrentArtwork() {
+        return currentArtwork;
+    }
+
+    /** Imagen de la portada actual, o {@code null} si no está disponible. */
+    public BufferedImage getCurrentArtworkImage() {
+        ArtworkSnapshot snapshot = currentArtwork;
+        return snapshot != null ? snapshot.image() : null;
+    }
+
+    /** URL de la portada actual, o {@code null} si no hay ninguna. */
+    public String getCurrentArtworkUrl() {
+        ArtworkSnapshot snapshot = currentArtwork;
+        return snapshot != null ? snapshot.url() : null;
     }
 
     public void togglePause() {
@@ -660,14 +811,23 @@ public class MusicPlayerManager {
     }
 
     public void restartTrack() {
-        if (currentTrack != null) {
-            lastPlaybackError = null;
-            lastErrorLoginBlock = false;
-            AudioTrack clone = currentTrack.makeClone();
-            this.currentTrack = clone;
-            player.setPaused(false);
-            player.playTrack(clone);
+        if (currentTrack == null) {
+            return;
         }
+        lastPlaybackError = null;
+        lastErrorLoginBlock = false;
+        player.setPaused(false);
+        if (currentTrack.isSeekable()) {
+            // Reinicio inmediato sin clonar ni reabrir el stream (evita cortes
+            // y carreras con stop() si el usuario vuelve enseguida al menú).
+            currentTrack.setPosition(0L);
+            audioOutput.flush();
+            return;
+        }
+        AudioTrack clone = currentTrack.makeClone();
+        this.currentTrack = clone;
+        audioOutput.flush();
+        player.playTrack(clone);
     }
 
     public void nextTrack() {

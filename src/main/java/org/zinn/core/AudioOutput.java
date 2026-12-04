@@ -13,6 +13,7 @@ public class AudioOutput {
 
     private final AudioPlayer player;
     private Thread outputThread;
+    private volatile SourceDataLine line;
 
     public AudioOutput(AudioPlayer player) {
         this.player = player;
@@ -24,11 +25,12 @@ public class AudioOutput {
         AudioFormat format = new AudioFormat(44100f, 16, 2, true, true);
 
         DataLine.Info info = new DataLine.Info(SourceDataLine.class, format);
-        SourceDataLine line = (SourceDataLine) AudioSystem.getLine(info);
+        SourceDataLine openedLine = (SourceDataLine) AudioSystem.getLine(info);
+        this.line = openedLine;
 
         // Buffer de hardware más grande para evitar el sonido entrecortado
-        line.open(format, 17640); // 100ms de buffer
-        line.start();
+        openedLine.open(format, 17640); // 100ms de buffer
+        openedLine.start();
 
         outputThread = new Thread(() -> {
             try {
@@ -40,7 +42,7 @@ public class AudioOutput {
                         // Solo escribimos si el frame está completo (múltiplo de 4)
                         int safeLength = (data.length / 4) * 4;
                         if (safeLength > 0) {
-                            line.write(data, 0, safeLength);
+                            openedLine.write(data, 0, safeLength);
                         }
                     } else {
                         // Si no hay audio, esperamos un poco
@@ -52,11 +54,23 @@ public class AudioOutput {
             } catch (Exception e) {
                 log.error("Error en la salida de audio", e);
             } finally {
-                line.close();
+                openedLine.close();
             }
         });
 
         outputThread.setDaemon(true);
         outputThread.start();
+    }
+
+    /** Descarta de inmediato el audio pendiente en el buffer de hardware. */
+    public void flush() {
+        SourceDataLine current = this.line;
+        if (current != null && current.isOpen()) {
+            try {
+                current.flush();
+            } catch (RuntimeException e) {
+                log.debug("No se pudo vaciar la línea de audio", e);
+            }
+        }
     }
 }

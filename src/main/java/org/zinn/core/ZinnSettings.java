@@ -27,6 +27,9 @@ public final class ZinnSettings {
     public static final String BORDERS_KEY = "ui.borders";
     public static final String SECTION_LABELS_KEY = "ui.section.labels";
     public static final String UI_SCALE_KEY = "ui.scale";
+    public static final String ARTWORK_KEY = "ui.artwork";
+    public static final String DYNAMIC_THEME_KEY = "ui.dynamic.theme";
+    public static final String AMBIENT_BLUR_KEY = "ui.ambient.blur";
 
     /** Escala compacta: contenido angosto y centrado en pantallas pequeñas. */
     public static final String SCALE_COMPACT = "compacta";
@@ -58,6 +61,9 @@ public final class ZinnSettings {
     private boolean bordersEnabled = true;
     private boolean sectionLabelsEnabled = true;
     private String uiScale = SCALE_MEDIUM;
+    private boolean artworkEnabled = true;
+    private boolean dynamicThemeEnabled = true;
+    private boolean ambientBlurEnabled = true;
 
     private ZinnSettings(Path path) {
         this.path = path;
@@ -78,6 +84,9 @@ public final class ZinnSettings {
             settings.sectionLabelsEnabled = parseSectionLabelsEnabled(
                     settings.properties.getProperty(SECTION_LABELS_KEY));
             settings.uiScale = parseUiScale(settings.properties.getProperty(UI_SCALE_KEY));
+            settings.artworkEnabled = parseToggle(settings.properties.getProperty(ARTWORK_KEY));
+            settings.dynamicThemeEnabled = parseToggle(settings.properties.getProperty(DYNAMIC_THEME_KEY));
+            settings.ambientBlurEnabled = parseToggle(settings.properties.getProperty(AMBIENT_BLUR_KEY));
             if (settings.properties.containsKey(LOCAL_DIR_KEY)) {
                 settings.localMusicDir = parsePath(settings.properties.getProperty(LOCAL_DIR_KEY));
             } else {
@@ -152,6 +161,30 @@ public final class ZinnSettings {
         this.uiScale = parseUiScale(scale);
     }
 
+    public boolean isArtworkEnabled() {
+        return artworkEnabled;
+    }
+
+    public void setArtworkEnabled(boolean enabled) {
+        this.artworkEnabled = enabled;
+    }
+
+    public boolean isDynamicThemeEnabled() {
+        return dynamicThemeEnabled;
+    }
+
+    public void setDynamicThemeEnabled(boolean enabled) {
+        this.dynamicThemeEnabled = enabled;
+    }
+
+    public boolean isAmbientBlurEnabled() {
+        return ambientBlurEnabled;
+    }
+
+    public void setAmbientBlurEnabled(boolean enabled) {
+        this.ambientBlurEnabled = enabled;
+    }
+
     public void save() {
         if (path == null) {
             return;
@@ -162,6 +195,9 @@ public final class ZinnSettings {
         properties.setProperty(BORDERS_KEY, Boolean.toString(bordersEnabled));
         properties.setProperty(SECTION_LABELS_KEY, Boolean.toString(sectionLabelsEnabled));
         properties.setProperty(UI_SCALE_KEY, uiScale);
+        properties.setProperty(ARTWORK_KEY, Boolean.toString(artworkEnabled));
+        properties.setProperty(DYNAMIC_THEME_KEY, Boolean.toString(dynamicThemeEnabled));
+        properties.setProperty(AMBIENT_BLUR_KEY, Boolean.toString(ambientBlurEnabled));
         if (localMusicDir != null) {
             // Se guardan con barras normales: el archivo queda legible y portable,
             // y Path.of las acepta igualmente en Windows.
@@ -203,14 +239,16 @@ public final class ZinnSettings {
 
     /** Los bordes están activados salvo que el archivo diga explícitamente {@code false}. */
     static boolean parseBordersEnabled(String value) {
-        if (value == null || value.isBlank()) {
-            return true;
-        }
-        return !"false".equalsIgnoreCase(value.trim());
+        return parseToggle(value);
     }
 
     /** Las etiquetas de sección están activadas salvo que el archivo diga {@code false}. */
     static boolean parseSectionLabelsEnabled(String value) {
+        return parseToggle(value);
+    }
+
+    /** Ajustes de portada y color dinámico activados salvo {@code false} explícito. */
+    static boolean parseToggle(String value) {
         if (value == null || value.isBlank()) {
             return true;
         }
