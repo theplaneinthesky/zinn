@@ -253,6 +253,19 @@ public record ThemePalette(
         return background != null && !background.isBlank();
     }
 
+    /** Devuelve una copia con otro color de fondo (usado para el difuminado ambiental). */
+    public ThemePalette withBackground(String newBackground) {
+        if (newBackground == null || newBackground.isBlank()) {
+            return this;
+        }
+        return new ThemePalette(
+                id, displayName, trueColor,
+                newBackground, surface, border, accent, highlight,
+                textPrimary, textMuted, lyricActive, lyricNeighbor, lyricPast,
+                progressFilled, progressHead, progressEmpty,
+                success, warning, error);
+    }
+
     /**
      * Devuelve el tema con ese id, con respaldo a Medianoche si falta o es
      * desconocido.

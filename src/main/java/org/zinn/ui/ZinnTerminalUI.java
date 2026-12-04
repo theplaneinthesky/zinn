@@ -16,6 +16,7 @@ import org.zinn.core.MusicPlayerManager;
 import org.zinn.core.MusicPlayerManager.OauthFlowResult;
 import org.zinn.core.SearchSource;
 import org.zinn.core.ZinnSettings;
+import org.zinn.model.ArtworkSnapshot;
 import org.zinn.model.LyricWindow;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -93,6 +94,13 @@ public class ZinnTerminalUI {
     private volatile boolean terminalResized;
     private boolean mainMenuHelpShown;
     private ThemePalette theme;
+    private final PixelArtRenderer pixelArtRenderer = new PixelArtRenderer();
+    private final SixelImageRenderer sixelRenderer = new SixelImageRenderer();
+    private final CoverPaletteExtractor coverPaletteExtractor = new CoverPaletteExtractor();
+    private String dynamicThemeKey;
+    private List<String> activeAmbientGradient;
+    private int frameRowIndex;
+    private String pendingSixelOverlay;
 
     public ZinnTerminalUI(MusicPlayerManager playerManager) {
         this.playerManager = playerManager;
@@ -127,6 +135,7 @@ public class ZinnTerminalUI {
     }
 
     private void reloadTheme() {
+        this.dynamicThemeKey = null;
         this.theme = resolveTheme();
         applyTerminalBackground();
     }
@@ -286,8 +295,7 @@ public class ZinnTerminalUI {
         boolean searching = searchText != null;
         BoxRenderer box = currentBox();
         int colWidth = Math.max(24, box.contentWidth() / 2);
-        printLine("");
-        printLine(box.topBorder("ZINN · REPRODUCTOR"));
+        printLine(box.topBorder("ZINN"));
         printLine(box.row(""));
         if (terminalWidth() >= 60) {
             for (String line : LOGO) {
@@ -309,24 +317,36 @@ public class ZinnTerminalUI {
                     + highlight(visibleText)
                     + AnsiStyle.keyHint(theme, "_")));
             printLine(box.row(muted("Escribe el texto y pulsa Enter · ESC cancela · Backspace borra.")));
+            printLine(box.bottomBorder("[Enter] buscar · [ESC] cancelar"));
         } else {
-            printLine(box.twoColumnRow(
-                    AnsiStyle.keyHint(theme, "[B]/[Enter]") + muted(" Buscar"),
-                    AnsiStyle.keyHint(theme, "[L]") + muted(" Biblioteca local"),
-                    colWidth));
-            printLine(box.twoColumnRow(
-                    AnsiStyle.keyHint(theme, "[A]") + muted(" Ajustes"),
-                    AnsiStyle.keyHint(theme, "[Q]/[ESC]") + muted(" Salir"),
-                    colWidth));
+            printLine(box.row(""));
             if (helpVisible) {
-                printLine(box.sectionDivider("CONTROLES"));
+                printLine(box.sectionDivider(sectionLabel("CONTROLES")));
                 printLine(box.row(muted("Atajos: [B], [/] o [Enter] buscar · [L] local · [A] ajustes · [Q] salir")));
                 printLine(box.row(muted("También acepta palabras: local, local <texto>, ajustes y exit.")));
+                printLine(box.row(""));
             }
+            String helpAction = AnsiStyle.keyHint(theme, "[?]")
+                    + muted(helpVisible ? " Ocultar" : " Ayuda");
+            String allCommands = AnsiStyle.keyHint(theme, "[B]/[Enter]") + muted(" Buscar  ·  ")
+                    + AnsiStyle.keyHint(theme, "[L]") + muted(" Local  ·  ")
+                    + AnsiStyle.keyHint(theme, "[A]") + muted(" Ajustes  ·  ")
+                    + AnsiStyle.keyHint(theme, "[Q]") + muted(" Salir  ·  ")
+                    + helpAction;
+            if (AnsiStyle.visibleWidth(allCommands) <= box.contentWidth()) {
+                printLine(box.centeredRow(allCommands));
+            } else {
+                printLine(box.twoColumnRow(
+                        AnsiStyle.keyHint(theme, "[B]/[Enter]") + muted(" Buscar"),
+                        AnsiStyle.keyHint(theme, "[L]") + muted(" Local"),
+                        colWidth));
+                printLine(box.row(
+                        AnsiStyle.keyHint(theme, "[A]") + muted(" Ajustes  ·  ")
+                                + AnsiStyle.keyHint(theme, "[Q]") + muted(" Salir  ·  ")
+                                + helpAction));
+            }
+            printLine(box.bottomBorder());
         }
-        printLine(box.bottomBorder(searching
-                ? "[Enter] buscar · [ESC] cancelar"
-                : helpVisible ? "[?] Ocultar ayuda" : "[?] Ayuda"));
     }
 
     private String searchLabel() {
@@ -496,6 +516,12 @@ public class ZinnTerminalUI {
                             new MenuOption("Iniciar sesión en YouTube (OAuth2)", oauthStatusLabel()),
                             new MenuOption("Carpeta local de música", localDirLabel()),
                             new MenuOption("Tema visual", theme.displayName()),
+                            new MenuOption("Portada del álbum",
+                                    artworkEnabled() ? "Activada" : "Desactivada"),
+                            new MenuOption("Color dinámico por álbum",
+                                    dynamicThemeEnabled() ? "Activado" : "Desactivado"),
+                            new MenuOption("Fondo difuminado",
+                                    ambientBlurEnabled() ? "Activado" : "Desactivado"),
                             new MenuOption("Bordes del marco",
                                     bordersEnabled() ? "Activados" : "Desactivados"),
                             new MenuOption("Etiquetas de sección",
@@ -504,7 +530,7 @@ public class ZinnTerminalUI {
                             new MenuOption("Volver al menú", "")),
                     "[↑/↓] mover · [Enter] elegir · [ESC] volver");
 
-            if (!running || selected < 0 || selected == 7) {
+            if (!running || selected < 0 || selected == 10) {
                 return;
             }
 
@@ -525,9 +551,23 @@ public class ZinnTerminalUI {
                     changeTheme();
                     return;
                 }
-                case 4 -> playerManager.setBordersEnabled(!playerManager.isBordersEnabled());
-                case 5 -> playerManager.setSectionLabelsEnabled(!playerManager.isSectionLabelsEnabled());
-                case 6 -> {
+                case 4 -> {
+                    playerManager.setArtworkEnabled(!playerManager.isArtworkEnabled());
+                    // Con la portada desactivada, el color dinámico deja de tener imagen.
+                    if (!playerManager.isArtworkEnabled() && dynamicThemeKey != null) {
+                        reloadTheme();
+                    }
+                }
+                case 5 -> {
+                    playerManager.setDynamicThemeEnabled(!playerManager.isDynamicThemeEnabled());
+                    if (!playerManager.isDynamicThemeEnabled() && dynamicThemeKey != null) {
+                        reloadTheme();
+                    }
+                }
+                case 6 -> playerManager.setAmbientBlurEnabled(!playerManager.isAmbientBlurEnabled());
+                case 7 -> playerManager.setBordersEnabled(!playerManager.isBordersEnabled());
+                case 8 -> playerManager.setSectionLabelsEnabled(!playerManager.isSectionLabelsEnabled());
+                case 9 -> {
                     changeUiScale();
                     return;
                 }
@@ -535,7 +575,7 @@ public class ZinnTerminalUI {
                     return;
                 }
             }
-            // Al alternar bordes o etiquetas se vuelve a dibujar Ajustes de inmediato.
+            // Al alternar una opción se vuelve a dibujar Ajustes de inmediato.
         }
     }
 
@@ -1256,6 +1296,7 @@ public class ZinnTerminalUI {
                     terminalResized = false;
                 }
 
+                refreshPlaybackTheme();
                 beginFrame(false);
                 renderPlayerFrame(controlsVisible, hintVisible);
                 endFrame();
@@ -1345,6 +1386,8 @@ public class ZinnTerminalUI {
             log.error("Error de lectura en consola", e);
         } finally {
             endRawInput(previous);
+            // El tema dinámico es temporal: se restaura siempre el elegido en Ajustes.
+            reloadTheme();
             // Reset antes de mostrar el cursor: ningún color puede sangrar al prompt.
             terminal.writer().print(AnsiStyle.RESET + SHOW_CURSOR);
             terminal.writer().flush();
@@ -1373,6 +1416,144 @@ public class ZinnTerminalUI {
         }
     }
 
+    /**
+     * Prepara las líneas de la portada pixel-art. La imagen se oculta si el
+     * ajuste está desactivado, si aún no llegó, si el marco es estrecho o si
+     * no hay alto suficiente para no romper el marco del reproductor.
+     */
+    private List<String> buildArtworkLines(BoxRenderer box) {
+        if (!artworkEnabled()) {
+            return null;
+        }
+        ArtworkSnapshot artwork = playerManager.getCurrentArtwork();
+        if (artwork == null || artwork.image() == null) {
+            return null;
+        }
+        int maxColumns = box.artworkColumns();
+        if (maxColumns <= 0) {
+            return null;
+        }
+        int height = terminalHeight();
+        int chosenColumns = 0;
+        int[] candidates = {
+                maxColumns,
+                BoxRenderer.ARTWORK_MEDIUM_COLUMNS,
+                14,
+                BoxRenderer.ARTWORK_COMPACT_COLUMNS,
+                BoxRenderer.ARTWORK_MIN_COLUMNS
+        };
+        for (int candidate : candidates) {
+            if (candidate > maxColumns || candidate < BoxRenderer.ARTWORK_MIN_COLUMNS) {
+                continue;
+            }
+            int candidateRows = candidate / 2;
+            if (height >= playerFrameRows(candidateRows)) {
+                chosenColumns = candidate;
+                break;
+            }
+        }
+        if (chosenColumns == 0 && height >= 18) {
+            chosenColumns = BoxRenderer.ARTWORK_MIN_COLUMNS;
+        }
+        if (chosenColumns <= 0) {
+            return null;
+        }
+        int rows = chosenColumns / 2;
+        List<String> lines = pixelArtRenderer.renderCached(
+                artwork.url(), artwork.image(), chosenColumns, rows, theme);
+        return lines.isEmpty() ? null : lines;
+    }
+
+    /** Filas totales del marco de reproducción con controles visibles. */
+    private static int playerFrameRows(int artworkRows) {
+        int nowPlayingRows = Math.max(5, artworkRows + 1);
+        return 1 + 1 + nowPlayingRows + 1 // borde superior + pad + Now Playing + pad inferior
+                + 1 + 1 + 7               // divisor + pad superior + rejilla de letras
+                + 5;                      // divisor, 3 filas de controles y borde inferior
+    }
+
+    private boolean artworkEnabled() {
+        return playerManager != null && playerManager.isArtworkEnabled();
+    }
+
+    private boolean dynamicThemeEnabled() {
+        return playerManager != null && playerManager.isDynamicThemeEnabled();
+    }
+
+    private boolean ambientBlurEnabled() {
+        return playerManager != null && playerManager.isAmbientBlurEnabled();
+    }
+
+    private int chooseArtworkColumns(BoxRenderer box) {
+        int maxColumns = box.artworkColumns();
+        if (maxColumns <= 0) {
+            return 0;
+        }
+        int height = terminalHeight();
+        int[] candidates = {
+                maxColumns,
+                BoxRenderer.ARTWORK_MEDIUM_COLUMNS,
+                14,
+                BoxRenderer.ARTWORK_COMPACT_COLUMNS,
+                BoxRenderer.ARTWORK_MIN_COLUMNS
+        };
+        for (int candidate : candidates) {
+            if (candidate > maxColumns || candidate < BoxRenderer.ARTWORK_MIN_COLUMNS) {
+                continue;
+            }
+            int candidateRows = candidate / 2;
+            if (height >= playerFrameRows(candidateRows)) {
+                return candidate;
+            }
+        }
+        return height >= 18 ? BoxRenderer.ARTWORK_MIN_COLUMNS : 0;
+    }
+
+    private List<String> blankArtworkSlot(int columns, int rows) {
+        String blank = " ".repeat(columns);
+        List<String> lines = new ArrayList<>(rows);
+        for (int i = 0; i < rows; i++) {
+            lines.add(blank);
+        }
+        return lines;
+    }
+
+    /**
+     * Aplica el tema dinámico de la portada una sola vez por imagen y restaura
+     * el tema manual cuando la pista no tiene portada o el ajuste está
+     * desactivado. También tiñe el fondo real de la terminal con OSC 11.
+     */
+    private void refreshPlaybackTheme() {
+        if (!dynamicThemeEnabled()) {
+            if (dynamicThemeKey != null) {
+                reloadTheme();
+            }
+            return;
+        }
+        ThemePalette manual = resolveTheme();
+        if (!manual.trueColor()) {
+            // Clásico Terminal no usa RGB: se respeta el tema del usuario.
+            if (dynamicThemeKey != null) {
+                reloadTheme();
+            }
+            return;
+        }
+        ArtworkSnapshot artwork = playerManager.getCurrentArtwork();
+        if (artwork == null || artwork.image() == null) {
+            if (dynamicThemeKey != null) {
+                reloadTheme();
+            }
+            return;
+        }
+        String key = artwork.url() != null ? artwork.url() : "portada";
+        if (key.equals(dynamicThemeKey)) {
+            return;
+        }
+        dynamicThemeKey = key;
+        this.theme = coverPaletteExtractor.extract(artwork.image(), key);
+        applyTerminalBackground();
+    }
+
     private void renderPlayerFrame(boolean controlsVisible, boolean controlsHintVisible) {
         BoxRenderer box = playerBox();
         String title = playerManager.getCurrentTitle();
@@ -1384,53 +1565,105 @@ public class ZinnTerminalUI {
         long durationMs = playerManager.getTotalDuration();
         long lyricOffsetMs = playerManager.getLyricOffsetMs();
 
-        String status = paused
-                ? AnsiStyle.styled(theme, theme.accent(), "|| pausado", AnsiStyle.Style.BOLD)
-                : AnsiStyle.styled(theme, theme.accentLight(), "▶ reproduciendo", AnsiStyle.Style.BOLD);
-        if (lyricOffsetMs != 0L) {
-            status = status + muted("  " + formatLyricOffset(lyricOffsetMs));
+        ArtworkSnapshot artwork = playerManager.getCurrentArtwork();
+        boolean hasArtworkImage = artwork != null && artwork.image() != null;
+
+        int artCols = artworkEnabled() && hasArtworkImage ? chooseArtworkColumns(box) : 0;
+        int artRows = artCols / 2;
+        int nowPlayingHeight = artCols > 0 ? artRows + 1 : 5;
+        int baseWithControls = 1 + 1 + nowPlayingHeight + 1 + 1 + 1 + 7 + 5;
+        boolean compactControls = controlsVisible && terminalHeight() < baseWithControls;
+        int estimatedRows = 1 + 1 + nowPlayingHeight + 1 + 1 + (compactControls ? 5 : 8)
+                + (controlsVisible ? (compactControls ? 3 : 5) : 2);
+        if (ambientBlurEnabled() && theme.trueColor() && hasArtworkImage) {
+            activeAmbientGradient = coverPaletteExtractor.extractAmbientGradient(
+                    artwork.image(), Math.max(estimatedRows, terminalHeight()));
+        } else {
+            activeAmbientGradient = null;
         }
 
-        printLine(box.topBorder(AnsiStyle.brand(theme, "ZINN"), status));
-        for (String row : box.nowPlayingRows(title, artist, album, positionMs, durationMs, null)) {
+        List<String> artworkLines = null;
+        pendingSixelOverlay = null;
+        if (artCols > 0 && hasArtworkImage) {
+            if (isInteractiveTerminal() && theme.trueColor()) {
+                String sixel = sixelRenderer.renderCached(
+                        artwork.url(), artwork.image(), artCols, artRows);
+                if (!sixel.isEmpty()) {
+                    artworkLines = blankArtworkSlot(artCols, artRows);
+                    int sixelCol = box.leftMargin() + 3; // borde + espacio interior (base 1)
+                    pendingSixelOverlay = "\033[3;" + sixelCol + "H" + sixel + AnsiStyle.RESET;
+                }
+            }
+            if (artworkLines == null) {
+                artworkLines = buildArtworkLines(box);
+            }
+        }
+
+        boolean brandVisible = controlsVisible || controlsHintVisible;
+        String subtitleColor = theme.trueColor() ? theme.border() : theme.textMuted();
+        String leftHeader = brandVisible
+                ? AnsiStyle.brand(theme, "ZINN")
+                        + AnsiStyle.styled(theme, subtitleColor, "  Terminal Player")
+                : "";
+        String rightHeader = lyricOffsetMs != 0L ? muted(formatLyricOffset(lyricOffsetMs)) : "";
+        printLine(rightHeader.isEmpty()
+                ? box.topBorder(leftHeader)
+                : box.topBorder(leftHeader, rightHeader));
+        printLine(box.row(""));
+        for (String row : box.nowPlayingRows(
+                title, artist, album, positionMs, durationMs, paused, artworkLines)) {
             printLine(row);
         }
+        printLine(box.row(""));
         printLine(box.sectionDivider(sectionLabel("LETRAS")));
-        renderLyricPanel(box);
+        if (!compactControls) {
+            printLine(box.row(""));
+        }
+        renderLyricPanel(box, compactControls);
 
         if (controlsVisible) {
             int colWidth = Math.max(24, box.contentWidth() / 2);
-            printLine(box.sectionDivider(sectionLabel("CONTROLES")));
-            printLine(box.twoColumnRow(
-                    AnsiStyle.keyHint(theme, "[Espacio/P]") + muted(" Play/Pausa"),
-                    AnsiStyle.keyHint(theme, "[←/→]") + muted(" -10s / +10s"),
-                    colWidth));
-            printLine(box.twoColumnRow(
-                    AnsiStyle.keyHint(theme, "[R]") + muted(" Reiniciar"),
-                    AnsiStyle.keyHint(theme, "[-/+/0]") + muted(" Sincronía letra"),
-                    colWidth));
-            printLine(box.twoColumnRow(
-                    AnsiStyle.keyHint(theme, "[N]") + muted(" Siguiente"),
-                    AnsiStyle.keyHint(theme, "[Q/ESC]") + muted(" Volver al menú"),
-                    colWidth));
+            if (!compactControls) {
+                printLine(box.sectionDivider(sectionLabel("CONTROLES")));
+                printLine(box.twoColumnRow(
+                        AnsiStyle.keyHint(theme, "[Espacio/P]") + muted(" Play/Pausa"),
+                        AnsiStyle.keyHint(theme, "[←/→]") + muted(" -10s / +10s"),
+                        colWidth));
+                printLine(box.twoColumnRow(
+                        AnsiStyle.keyHint(theme, "[R]") + muted(" Reiniciar"),
+                        AnsiStyle.keyHint(theme, "[-/+/0]") + muted(" Sincronía letra"),
+                        colWidth));
+                printLine(box.twoColumnRow(
+                        AnsiStyle.keyHint(theme, "[N]") + muted(" Siguiente"),
+                        AnsiStyle.keyHint(theme, "[Q/ESC]") + muted(" Volver al menú"),
+                        colWidth));
+            } else {
+                printLine(box.twoColumnRow(
+                        AnsiStyle.keyHint(theme, "[Espacio]") + muted(" Pausa · ")
+                                + AnsiStyle.keyHint(theme, "[←/→]") + muted(" ±10s"),
+                        AnsiStyle.keyHint(theme, "[R]") + muted(" Reiniciar · ")
+                                + AnsiStyle.keyHint(theme, "[-/+/0]") + muted(" Letra"),
+                        colWidth));
+                printLine(box.twoColumnRow(
+                        AnsiStyle.keyHint(theme, "[N]") + muted(" Siguiente"),
+                        AnsiStyle.keyHint(theme, "[Q/ESC]") + muted(" Menú"),
+                        colWidth));
+            }
             printLine(box.bottomBorder("[?] Ocultar controles"));
         } else if (controlsHintVisible) {
-            printLine(box.row(""));
             printLine(box.row(""));
             printLine(box.bottomBorder("[?] Controles"));
         } else {
             printLine(box.row(""));
-            printLine(box.row(""));
             printLine(box.bottomBorder());
         }
-        printLine("");
     }
 
     /**
-     * Rejilla fija de 7 filas: 2 versos pasados, 1 fila vacía, la fila central
-     * (verso actual o pausa instrumental), 1 fila vacía y 2 versos próximos.
+     * Rejilla fija de 7 filas (o 5 en modo compacto con controles abiertos en
+     * ventanas bajas) para no desplazar {@code ZINN} ni la portada hacia arriba.
      */
-    private void renderLyricPanel(BoxRenderer box) {
+    private void renderLyricPanel(BoxRenderer box, boolean compact) {
         LyricStatus status = playerManager.getLyricStatus();
         String[] rows = new String[7];
         String center;
@@ -1477,7 +1710,9 @@ public class ZinnTerminalUI {
             }
         }
 
-        printLyricRow(box, rows[0], true);
+        if (!compact) {
+            printLyricRow(box, rows[0], true);
+        }
         printLyricRow(box, rows[1], true);
         printLine(box.centeredRow(""));
         if (message) {
@@ -1492,7 +1727,9 @@ public class ZinnTerminalUI {
         }
         printLine(box.centeredRow(""));
         printLyricRow(box, rows[5], false);
-        printLyricRow(box, rows[6], false);
+        if (!compact) {
+            printLyricRow(box, rows[6], false);
+        }
     }
 
     private void printLyricRow(BoxRenderer box, String text, boolean past) {
@@ -1867,6 +2104,9 @@ public class ZinnTerminalUI {
     private void beginFrame(boolean clearScreen) {
         frameBuffer.setLength(0);
         frameActive = true;
+        frameRowIndex = 0;
+        activeAmbientGradient = null;
+        pendingSixelOverlay = null;
         String background = AnsiStyle.lineBackground(theme);
         frameBuffer.append(HOME).append(background);
         if (clearScreen) {
@@ -1880,11 +2120,19 @@ public class ZinnTerminalUI {
             return;
         }
         frameActive = false;
+        String tailBg = (activeAmbientGradient != null && !activeAmbientGradient.isEmpty())
+                ? AnsiStyle.bg(activeAmbientGradient.get(activeAmbientGradient.size() - 1))
+                : AnsiStyle.lineBackground(theme);
         // Cerrar el estilo antes de borrar la cola evita que el color se cuele
         // en la siguiente vista o en el prompt de JLine.
-        frameBuffer.append(AnsiStyle.lineBackground(theme))
+        frameBuffer.append(tailBg)
                 .append(ERASE_TO_END)
                 .append(AnsiStyle.RESET);
+        if (pendingSixelOverlay != null && !pendingSixelOverlay.isEmpty()) {
+            frameBuffer.append(pendingSixelOverlay);
+        }
+        activeAmbientGradient = null;
+        pendingSixelOverlay = null;
         writeRaw(frameBuffer.toString());
         frameBuffer.setLength(0);
     }
@@ -1893,7 +2141,18 @@ public class ZinnTerminalUI {
         // Recortar al ancho evita saltos de línea que desalinean el redibujado in-place.
         String fitted = fitToWidth(text);
         // Fuera del buffer alternativo no se tiñe la pantalla normal.
-        String background = inAlternateScreen ? AnsiStyle.lineBackground(theme) : "";
+        String baseBackground = inAlternateScreen ? AnsiStyle.lineBackground(theme) : "";
+        String background = baseBackground;
+        if (frameActive && inAlternateScreen && activeAmbientGradient != null && !activeAmbientGradient.isEmpty()) {
+            int rowIdx = Math.min(frameRowIndex, activeAmbientGradient.size() - 1);
+            background = AnsiStyle.bg(activeAmbientGradient.get(rowIdx));
+            if (!baseBackground.isEmpty()) {
+                fitted = fitted.replace(baseBackground, background);
+            }
+        }
+        if (frameActive) {
+            frameRowIndex++;
+        }
         String line = background + fitted + background + ERASE_LINE + AnsiStyle.RESET + LINE_BREAK;
         if (frameActive) {
             frameBuffer.append(line);

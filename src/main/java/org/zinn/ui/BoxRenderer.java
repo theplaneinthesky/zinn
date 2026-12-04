@@ -28,9 +28,21 @@ public final class BoxRenderer {
     public static final int MIN_FALLBACK_WIDTH = 8;
 
     /** Ancho mínimo del marco para reservar el bloque lateral de portada. */
-    public static final int ARTWORK_MIN_WIDTH = 88;
-    /** Columnas reservadas para la portada pixel-art (fase siguiente). */
+    public static final int ARTWORK_MIN_WIDTH = 54;
+    /** A partir de este ancho la portada usa tamaño amplio (20×10). */
+    public static final int ARTWORK_WIDE_WIDTH = 82;
+    /** A partir de este ancho la portada usa tamaño medio (16×8). */
+    public static final int ARTWORK_MEDIUM_WIDTH = 68;
+    /** Columnas de la portada pixel-art amplia (20×10 celdas = 40×20 subpíxeles). */
     public static final int ARTWORK_COLUMNS = 20;
+    /** Columnas de la portada mediana (16×8 celdas = 32×16 subpíxeles). */
+    public static final int ARTWORK_MEDIUM_COLUMNS = 16;
+    /** Columnas de la portada compacta (12×6 celdas = 24×12 subpíxeles). */
+    public static final int ARTWORK_COMPACT_COLUMNS = 12;
+    /** Mínimo absoluto de columnas para terminales muy bajas (10×5 celdas). */
+    public static final int ARTWORK_MIN_COLUMNS = 10;
+    /** Tope de ancho para la barra de progreso cuando acompaña a una portada. */
+    private static final int MAX_PROGRESS_BAR_WITH_ARTWORK = 46;
 
     private final ThemePalette theme;
     private final int boxWidth;
@@ -123,6 +135,28 @@ public final class BoxRenderer {
 
     public ThemePalette theme() {
         return theme;
+    }
+
+    /**
+     * Columnas de portada que caben en este marco: 16 en escala amplia, 14 en
+     * escala media, 10 en escala compacta y 0 cuando la ventana es muy estrecha.
+     */
+    public int artworkColumns() {
+        if (boxWidth < ARTWORK_MIN_WIDTH) {
+            return 0;
+        }
+        if (boxWidth >= ARTWORK_WIDE_WIDTH) {
+            return ARTWORK_COLUMNS;
+        }
+        if (boxWidth >= ARTWORK_MEDIUM_WIDTH) {
+            return ARTWORK_MEDIUM_COLUMNS;
+        }
+        return ARTWORK_COMPACT_COLUMNS;
+    }
+
+    /** Filas del bloque de portada; mantiene píxeles cuadrados (columnas/2). */
+    public int artworkRows() {
+        return artworkColumns() / 2;
     }
 
     public String topBorder(String title) {
@@ -348,13 +382,71 @@ public final class BoxRenderer {
                                        long positionMs,
                                        long durationMs,
                                        List<String> artworkLines) {
-        boolean withArtwork = artworkLines != null && !artworkLines.isEmpty()
+        return nowPlayingRows(title, artist, album, positionMs, durationMs, false, artworkLines);
+    }
+
+    /**
+     * Bloque modular de "Now Playing": título, artista — álbum, barra de
+     * progreso y controles de transporte ({@code «  ▶ / ■  »}) centrados bajo
+     * la barra.
+     */
+    public List<String> nowPlayingRows(String title,
+                                       String artist,
+                                       String album,
+                                       long positionMs,
+                                       long durationMs,
+                                       boolean paused,
+                                       List<String> artworkLines) {
+        int artworkColumns = artworkWidth(artworkLines);
+        boolean withArtwork = artworkColumns > 0
                 && boxWidth >= ARTWORK_MIN_WIDTH
-                && contentWidth > ARTWORK_COLUMNS + 12;
-        int metaWidth = withArtwork ? contentWidth - ARTWORK_COLUMNS - 2 : contentWidth;
+                && contentWidth > artworkColumns + 12;
+        int metaWidth = withArtwork ? contentWidth - artworkColumns - 2 : contentWidth;
+
+        List<String> rows = new ArrayList<>();
+        if (withArtwork) {
+            int artRows = artworkLines.size();
+            String blankArt = " ".repeat(artworkColumns);
+            String titleLine = AnsiStyle.trackTitle(theme, title == null || title.isBlank()
+                    ? "Cargando..." : title);
+            String subtitle = buildSubtitle(artist, album);
+            int rightStart = artworkColumns + 2;
+            int alignedBarWidth = ((contentWidth / 2) - rightStart) * 2;
+            int barWidth = alignedBarWidth >= 24
+                    ? Math.min(metaWidth, alignedBarWidth)
+                    : Math.min(metaWidth, MAX_PROGRESS_BAR_WITH_ARTWORK);
+            String barLine = renderProgressBar(positionMs, durationMs, barWidth, theme);
+            String transportLine = renderTransportControls(paused, barWidth);
+
+            // Colocar título/subtítulo centrados en la zona superior de la portada,
+            // la barra de progreso en la última fila de la portada y «  ▶  » justo
+            // en la primera línea debajo de la portada.
+            int barRow = Math.max(2, artRows - 1);
+            int headerBlockSize = subtitle.isEmpty() ? 1 : 2;
+            int headerStart = Math.max(0, (barRow - headerBlockSize) / 2);
+
+            for (int index = 0; index < artRows; index++) {
+                String left = artworkLines.get(index);
+                String artwork = AnsiStyle.padRight(
+                        AnsiStyle.fitToWidth(left, artworkColumns, theme), artworkColumns);
+                String right = "";
+                if (index == headerStart) {
+                    right = titleLine;
+                } else if (!subtitle.isEmpty() && index == headerStart + 1) {
+                    right = "  " + subtitle;
+                } else if (index == barRow) {
+                    right = barLine;
+                }
+                rows.add(row(artwork + AnsiStyle.lineBackground(theme) + "  "
+                        + AnsiStyle.fitToWidth(right, metaWidth, theme)));
+            }
+            // Primera línea debajo de la portada: controles «  ▶  » / «  ■  » bajo la barra.
+            rows.add(row(blankArt + AnsiStyle.lineBackground(theme) + "  "
+                    + AnsiStyle.fitToWidth(transportLine, metaWidth, theme)));
+            return rows;
+        }
 
         List<String> meta = new ArrayList<>();
-        meta.add("");
         meta.add(AnsiStyle.trackTitle(theme, title == null || title.isBlank()
                 ? "Cargando..." : title));
         String subtitle = buildSubtitle(artist, album);
@@ -363,21 +455,34 @@ public final class BoxRenderer {
         }
         meta.add("");
         meta.add(renderProgressBar(positionMs, durationMs, metaWidth, theme));
-
-        List<String> rows = new ArrayList<>();
-        int total = withArtwork ? Math.max(meta.size(), artworkLines.size()) : meta.size();
-        for (int index = 0; index < total; index++) {
-            String right = index < meta.size() ? meta.get(index) : "";
-            if (withArtwork) {
-                String left = index < artworkLines.size() ? artworkLines.get(index) : "";
-                String artwork = AnsiStyle.padRight(
-                        AnsiStyle.fitToWidth(left, ARTWORK_COLUMNS), ARTWORK_COLUMNS);
-                rows.add(row(artwork + "  " + AnsiStyle.fitToWidth(right, metaWidth)));
-            } else {
-                rows.add(row(right));
-            }
+        meta.add(renderTransportControls(paused, metaWidth));
+        for (String line : meta) {
+            rows.add(row(line));
         }
         return rows;
+    }
+
+    /**
+     * Ancho real del bloque de portada a partir de su primera línea. Permite
+     * que la TUI elija entre 16 o 20 columnas según el alto de la terminal sin
+     * romper la alineación.
+     */
+    private static int artworkWidth(List<String> artworkLines) {
+        if (artworkLines == null || artworkLines.isEmpty()) {
+            return 0;
+        }
+        int width = AnsiStyle.visibleWidth(artworkLines.get(0));
+        return Math.max(1, Math.min(ARTWORK_COLUMNS, width));
+    }
+
+    /** Controles de transporte centrados bajo la barra de progreso. */
+    private String renderTransportControls(boolean paused, int barWidth) {
+        String color = theme.accentLight();
+        String centerGlyph = AnsiStyle.styled(theme, color, paused ? "■" : "▶", AnsiStyle.Style.BOLD);
+        String controls = AnsiStyle.styled(theme, color, "«  ")
+                + centerGlyph
+                + AnsiStyle.styled(theme, color, "  »");
+        return AnsiStyle.center(controls, barWidth);
     }
 
     /** Compone {@code Artista — Álbum} omitiendo limpiamente los vacíos. */
