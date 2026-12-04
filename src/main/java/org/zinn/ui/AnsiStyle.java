@@ -17,6 +17,16 @@ public final class AnsiStyle {
     public static final String RESET = "\033[0m";
     public static final String BOLD = "\033[1m";
     public static final String DIM = "\033[2m";
+    public static final String ITALIC = "\033[3m";
+    public static final String UNDERLINE = "\033[4m";
+
+    /** Modificadores de peso aplicables con {@link #styled}. */
+    public enum Style {
+        BOLD,
+        ITALIC,
+        DIM,
+        UNDERLINE
+    }
 
     private static final Pattern CSI = Pattern.compile("\033\\[[0-9;?]*[A-Za-z]");
     private static final Pattern SGR = Pattern.compile("\033\\[[0-9;]*m");
@@ -51,6 +61,11 @@ public final class AnsiStyle {
         return ESC + "48;2;" + rgb[0] + ";" + rgb[1] + ";" + rgb[2] + "m";
     }
 
+    /** Alias directo de {@link #background(String)}. */
+    public static String bg(String hex) {
+        return background(hex);
+    }
+
     /**
      * Primer plano según el tema: TrueColor cuando el tema lo permite y color
      * ANSI estándar (16 colores) para presets minimalistas.
@@ -70,12 +85,106 @@ public final class AnsiStyle {
         return ansi16(hex, true);
     }
 
+    /** Secuencia de fondo global del tema, o cadena vacía si no define uno. */
+    public static String lineBackground(ThemePalette theme) {
+        if (theme == null || !theme.hasBackground()) {
+            return "";
+        }
+        return bg(theme, theme.background());
+    }
+
+    /**
+     * Reset que vuelve al fondo del tema en lugar de al fondo nativo. Evita los
+     * "huecos negros" que dejaría un {@code \033[0m} en medio de una tarjeta.
+     */
+    public static String resetToBackground(ThemePalette theme) {
+        return RESET + lineBackground(theme);
+    }
+
+    /**
+     * Aplica color de primer plano y/o fondo más un conjunto de modificadores
+     * de peso. Cierra siempre volviendo al fondo del tema.
+     */
+    public static String styled(ThemePalette theme, String fgHex, String text, Style... styles) {
+        return styledOn(theme, fgHex, null, text, styles);
+    }
+
+    /** Igual que {@link #styled} pero pinta también el fondo indicado. */
+    public static String styledOn(ThemePalette theme, String fgHex, String bgHex, String text,
+                                  Style... styles) {
+        StringBuilder builder = new StringBuilder();
+        if (fgHex != null && !fgHex.isBlank()) {
+            builder.append(fg(theme, fgHex));
+        }
+        if (bgHex != null && !bgHex.isBlank()) {
+            builder.append(bg(theme, bgHex));
+        }
+        if (styles != null) {
+            for (Style style : styles) {
+                if (style != null) {
+                    builder.append(switch (style) {
+                        case BOLD -> BOLD;
+                        case ITALIC -> ITALIC;
+                        case DIM -> DIM;
+                        case UNDERLINE -> UNDERLINE;
+                    });
+                }
+            }
+        }
+        builder.append(safe(text)).append(resetToBackground(theme));
+        return builder.toString();
+    }
+
+    // --- Helpers semánticos de jerarquía tipográfica -------------------------
+
+    public static String brand(ThemePalette theme, String text) {
+        return styled(theme, theme.accent(), text, Style.BOLD);
+    }
+
+    public static String trackTitle(ThemePalette theme, String text) {
+        return styled(theme, theme.accent(), text, Style.BOLD);
+    }
+
+    public static String artist(ThemePalette theme, String text) {
+        return styled(theme, theme.lyricNeighbor(), text);
+    }
+
+    public static String album(ThemePalette theme, String text) {
+        return styled(theme, theme.textMuted(), text, Style.ITALIC);
+    }
+
+    public static String lyricPast(ThemePalette theme, String text) {
+        // Mismo tono que los versos próximos: pasado y futuro enmarcan
+        // simétricamente al verso actual, que es el único protagonista.
+        return styled(theme, theme.lyricNeighbor(), text);
+    }
+
+    public static String lyricCurrent(ThemePalette theme, String text) {
+        return styled(theme, theme.lyricActive(), text, Style.BOLD);
+    }
+
+    public static String lyricUpcoming(ThemePalette theme, String text) {
+        return styled(theme, theme.lyricNeighbor(), text);
+    }
+
+    public static String selectedRow(ThemePalette theme, String text) {
+        return styledOn(theme, theme.textPrimary(), theme.surface(), text, Style.BOLD);
+    }
+
+    public static String keyHint(ThemePalette theme, String text) {
+        return styled(theme, theme.accent(), text);
+    }
+
     public static String bold(String text) {
         return BOLD + safe(text) + RESET;
     }
 
     public static String dim(String text) {
         return DIM + safe(text) + RESET;
+    }
+
+    public static String italic(String text) {
+        return ITALIC + safe(text) + RESET;
     }
 
     public static String reset() {
@@ -110,6 +219,15 @@ public final class AnsiStyle {
      * Si hay recorte añade {@code …} y termina siempre en {@link #RESET}.
      */
     public static String fitToWidth(String text, int maxColumns) {
+        return fitToWidth(text, maxColumns, null);
+    }
+
+    /**
+     * Recorta a {@code maxColumns} columnas conservando las secuencias ANSI.
+     * Si se indica {@code theme}, restaura el fondo del tema tras el {@code …}
+     * para evitar parches negros en el resto de la fila.
+     */
+    public static String fitToWidth(String text, int maxColumns, ThemePalette theme) {
         if (text == null || text.isEmpty() || maxColumns <= 0) {
             return "";
         }
@@ -163,7 +281,8 @@ public final class AnsiStyle {
         if (!truncated) {
             return fitted.toString();
         }
-        fitted.append(activeSgr).append('…').append(RESET);
+        String tailReset = theme != null ? resetToBackground(theme) : RESET;
+        fitted.append(activeSgr).append('…').append(tailReset);
         return fitted.toString();
     }
 
@@ -194,8 +313,10 @@ public final class AnsiStyle {
     }
 
     /**
-     * Cierra cualquier estilo activo. Si el texto ya termina en reset se deja
-     * intacto para no ensuciar cadenas sin color.
+     * Cierra cualquier estilo activo. Si el texto ya termina en una secuencia
+     * SGR (por ejemplo {@code \033[0m} o un fondo repintado con
+     * {@link #resetToBackground}) se deja intacto para no perder el fondo del
+     * tema.
      */
     public static String ensureClosed(String text) {
         if (text == null) {
@@ -204,8 +325,12 @@ public final class AnsiStyle {
         if (!text.contains("\033[")) {
             return text;
         }
-        if (text.endsWith(RESET) || text.endsWith("\033[m")) {
-            return text;
+        int lastStart = text.lastIndexOf("\033[");
+        if (lastStart >= 0) {
+            String tail = text.substring(lastStart);
+            if (tail.matches("\033\\[[0-9;]*m")) {
+                return text;
+            }
         }
         return text + RESET;
     }
