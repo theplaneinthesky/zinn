@@ -24,20 +24,40 @@ public final class ZinnSettings {
     public static final String SOURCE_KEY = "search.source";
     public static final String LOCAL_DIR_KEY = "local.music.dir";
     public static final String THEME_KEY = "ui.theme";
+    public static final String BORDERS_KEY = "ui.borders";
+    public static final String SECTION_LABELS_KEY = "ui.section.labels";
+    public static final String UI_SCALE_KEY = "ui.scale";
+
+    /** Escala compacta: contenido angosto y centrado en pantallas pequeñas. */
+    public static final String SCALE_COMPACT = "compacta";
+    /** Escala media (predeterminada): ancho equilibrado. */
+    public static final String SCALE_MEDIUM = "media";
+    /** Escala amplia: aprovecha terminales anchas. */
+    public static final String SCALE_WIDE = "amplia";
 
     /** Identificadores de los temas integrados en {@code org.zinn.ui.ThemePalette}. */
     public static final String THEME_MEDIANOCHE = "medianoche";
     public static final String THEME_CLASICO = "clasico";
-    public static final String THEME_OCEANO = "oceano";
+    public static final String THEME_GRAFITO = "grafito";
+    public static final String THEME_ZINNIA = "zinnia";
+    public static final String THEME_SALVIA = "salvia";
+    public static final String THEME_COBALTO = "cobalto";
     public static final String DEFAULT_THEME_ID = THEME_MEDIANOCHE;
-    public static final Set<String> KNOWN_THEME_IDS =
-            Set.of(THEME_MEDIANOCHE, THEME_CLASICO, THEME_OCEANO);
+    public static final Set<String> KNOWN_THEME_IDS = Set.of(
+            THEME_MEDIANOCHE, THEME_CLASICO, THEME_GRAFITO,
+            THEME_ZINNIA, THEME_SALVIA, THEME_COBALTO);
+
+    /** Id del tema retirado que se migra automáticamente a {@link #THEME_GRAFITO}. */
+    private static final String LEGACY_THEME_OCEANO = "oceano";
 
     private final Path path;
     private final Properties properties = new Properties();
     private SearchSource defaultSearchSource = SearchSource.YOUTUBE_MUSIC;
     private Path localMusicDir;
     private String themeId = DEFAULT_THEME_ID;
+    private boolean bordersEnabled = true;
+    private boolean sectionLabelsEnabled = true;
+    private String uiScale = SCALE_MEDIUM;
 
     private ZinnSettings(Path path) {
         this.path = path;
@@ -54,6 +74,10 @@ public final class ZinnSettings {
             settings.properties.load(reader);
             settings.defaultSearchSource = parseSource(settings.properties.getProperty(SOURCE_KEY));
             settings.themeId = parseThemeId(settings.properties.getProperty(THEME_KEY));
+            settings.bordersEnabled = parseBordersEnabled(settings.properties.getProperty(BORDERS_KEY));
+            settings.sectionLabelsEnabled = parseSectionLabelsEnabled(
+                    settings.properties.getProperty(SECTION_LABELS_KEY));
+            settings.uiScale = parseUiScale(settings.properties.getProperty(UI_SCALE_KEY));
             if (settings.properties.containsKey(LOCAL_DIR_KEY)) {
                 settings.localMusicDir = parsePath(settings.properties.getProperty(LOCAL_DIR_KEY));
             } else {
@@ -104,6 +128,30 @@ public final class ZinnSettings {
         this.themeId = parseThemeId(themeId);
     }
 
+    public boolean isBordersEnabled() {
+        return bordersEnabled;
+    }
+
+    public void setBordersEnabled(boolean bordersEnabled) {
+        this.bordersEnabled = bordersEnabled;
+    }
+
+    public boolean isSectionLabelsEnabled() {
+        return sectionLabelsEnabled;
+    }
+
+    public void setSectionLabelsEnabled(boolean sectionLabelsEnabled) {
+        this.sectionLabelsEnabled = sectionLabelsEnabled;
+    }
+
+    public String getUiScale() {
+        return uiScale;
+    }
+
+    public void setUiScale(String scale) {
+        this.uiScale = parseUiScale(scale);
+    }
+
     public void save() {
         if (path == null) {
             return;
@@ -111,6 +159,9 @@ public final class ZinnSettings {
 
         properties.setProperty(SOURCE_KEY, serializeSource(defaultSearchSource));
         properties.setProperty(THEME_KEY, themeId);
+        properties.setProperty(BORDERS_KEY, Boolean.toString(bordersEnabled));
+        properties.setProperty(SECTION_LABELS_KEY, Boolean.toString(sectionLabelsEnabled));
+        properties.setProperty(UI_SCALE_KEY, uiScale);
         if (localMusicDir != null) {
             // Se guardan con barras normales: el archivo queda legible y portable,
             // y Path.of las acepta igualmente en Windows.
@@ -136,7 +187,52 @@ public final class ZinnSettings {
             return DEFAULT_THEME_ID;
         }
         String normalized = value.trim().toLowerCase(Locale.ROOT).replace('_', '-');
-        return KNOWN_THEME_IDS.contains(normalized) ? normalized : DEFAULT_THEME_ID;
+        if (LEGACY_THEME_OCEANO.equals(normalized)) {
+            return THEME_GRAFITO;
+        }
+        return switch (normalized) {
+            case THEME_MEDIANOCHE, "medianoche-azul" -> THEME_MEDIANOCHE;
+            case THEME_CLASICO, "clásico", "terminal" -> THEME_CLASICO;
+            case THEME_GRAFITO, "grafito-calido", "grafito-cálido" -> THEME_GRAFITO;
+            case THEME_ZINNIA, "zinnia-naranja", "naranja", "orange" -> THEME_ZINNIA;
+            case THEME_SALVIA, "salvia-nocturna", "verde", "esmeralda", "green" -> THEME_SALVIA;
+            case THEME_COBALTO, "cobalto-puro", "azul", "blue" -> THEME_COBALTO;
+            default -> DEFAULT_THEME_ID;
+        };
+    }
+
+    /** Los bordes están activados salvo que el archivo diga explícitamente {@code false}. */
+    static boolean parseBordersEnabled(String value) {
+        if (value == null || value.isBlank()) {
+            return true;
+        }
+        return !"false".equalsIgnoreCase(value.trim());
+    }
+
+    /** Las etiquetas de sección están activadas salvo que el archivo diga {@code false}. */
+    static boolean parseSectionLabelsEnabled(String value) {
+        if (value == null || value.isBlank()) {
+            return true;
+        }
+        return !"false".equalsIgnoreCase(value.trim());
+    }
+
+    /**
+     * Normaliza la escala de interfaz guardada. Acepta alias en español e
+     * inglés y cae siempre a {@link #SCALE_MEDIUM} cuando el valor falta o no
+     * se reconoce.
+     */
+    public static String parseUiScale(String value) {
+        if (value == null || value.isBlank()) {
+            return SCALE_MEDIUM;
+        }
+        String normalized = value.trim().toLowerCase(Locale.ROOT);
+        return switch (normalized) {
+            case SCALE_COMPACT, "compact", "pequena", "pequeña", "small" -> SCALE_COMPACT;
+            case SCALE_MEDIUM, "medium", "normal", "default" -> SCALE_MEDIUM;
+            case SCALE_WIDE, "wide", "grande", "large" -> SCALE_WIDE;
+            default -> SCALE_MEDIUM;
+        };
     }
 
     static SearchSource parseSource(String value) {

@@ -40,12 +40,14 @@ public class LyricSynchronizer {
     private volatile LyricStatus status = LyricStatus.IDLE;
     private volatile NavigableMap<Long, String> lyrics = Collections.emptyNavigableMap();
     private volatile String plainLyrics;
+    private volatile String albumName;
     private volatile long offsetMs = 0L;
 
     public void loadLyricsForTrack(String title, String artist, long durationInSeconds) {
         long generation = requestId.incrementAndGet();
         lyrics = Collections.emptyNavigableMap();
         plainLyrics = null;
+        albumName = null;
         status = LyricStatus.LOADING;
 
         TrackMetadata metadata = TrackMetadata.from(title, artist, durationInSeconds);
@@ -65,6 +67,9 @@ public class LyricSynchronizer {
     }
 
     private void applyResult(LrcLibResult result) {
+        if (result != null && result.albumName() != null && !result.albumName().isBlank()) {
+            albumName = result.albumName().trim();
+        }
         if (result != null && result.hasSyncedLyrics()) {
             LyricParser parser = new LyricParser();
             parser.parse(result.syncedLyrics());
@@ -147,7 +152,18 @@ public class LyricSynchronizer {
             higher = snapshot.higherEntry(higher.getKey());
         }
 
-        return new LyricWindow(previous, current.getValue(), next);
+        // Una línea instrumental o vacía se trata como pausa musical: la TUI la
+        // pinta en la fila central fija (♫ · · ·) sin mover los versos próximos.
+        String currentLine = current.getValue();
+        if (currentLine == null || currentLine.isBlank()) {
+            currentLine = "~~~";
+        }
+
+        return new LyricWindow(previous, currentLine, next);
+    }
+
+    public String getAlbumName() {
+        return albumName;
     }
 
     public long getOffsetMs() {
@@ -182,6 +198,7 @@ public class LyricSynchronizer {
         requestId.incrementAndGet();
         lyrics = Collections.emptyNavigableMap();
         plainLyrics = null;
+        albumName = null;
         status = LyricStatus.IDLE;
         offsetMs = 0L;
     }

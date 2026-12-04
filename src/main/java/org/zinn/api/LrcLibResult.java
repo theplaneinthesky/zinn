@@ -9,6 +9,7 @@ public record LrcLibResult(
         String plainLyrics,
         String matchedTrack,
         String matchedArtist,
+        String albumName,
         long matchedDurationSeconds
 ) {
 

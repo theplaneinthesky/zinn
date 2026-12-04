@@ -553,6 +553,33 @@ public class MusicPlayerManager {
         settings.save();
     }
 
+    public boolean isBordersEnabled() {
+        return settings.isBordersEnabled();
+    }
+
+    public void setBordersEnabled(boolean enabled) {
+        settings.setBordersEnabled(enabled);
+        settings.save();
+    }
+
+    public boolean isSectionLabelsEnabled() {
+        return settings.isSectionLabelsEnabled();
+    }
+
+    public void setSectionLabelsEnabled(boolean enabled) {
+        settings.setSectionLabelsEnabled(enabled);
+        settings.save();
+    }
+
+    public String getUiScale() {
+        return settings.getUiScale();
+    }
+
+    public void setUiScale(String scale) {
+        settings.setUiScale(scale);
+        settings.save();
+    }
+
     public boolean isLastErrorLoginBlock() {
         return lastErrorLoginBlock;
     }
@@ -614,11 +641,13 @@ public class MusicPlayerManager {
         this.currentTrack = track;
         // Cada pista recupera su último desfase de letras; si no existe, se usa 0.
         lyricSynchronizer.setOffsetMs(lyricOffsetStore.get(track.getIdentifier()));
+        player.setPaused(false);
         player.playTrack(track);
         lyricSynchronizer.loadLyricsForTrack(track.getInfo().title, track.getInfo().author, track.getDuration() / 1000);
     }
 
     public void stop() {
+        player.setPaused(false);
         player.stopTrack();
         currentTrack = null;
         lastPlaybackError = null;
@@ -636,6 +665,7 @@ public class MusicPlayerManager {
             lastErrorLoginBlock = false;
             AudioTrack clone = currentTrack.makeClone();
             this.currentTrack = clone;
+            player.setPaused(false);
             player.playTrack(clone);
         }
     }
@@ -672,6 +702,14 @@ public class MusicPlayerManager {
 
     public String getCurrentArtist() {
         return currentTrack != null ? currentTrack.getInfo().author : null;
+    }
+
+    /** Álbum provisto por LRCLIB, o {@code null} si no existe. */
+    public String getCurrentAlbum() {
+        if (currentTrack == null) {
+            return null;
+        }
+        return lyricSynchronizer.getAlbumName();
     }
 
     public long getCurrentPosition() {

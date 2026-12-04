@@ -243,6 +243,7 @@ public class LrcLibClient {
                 plain.isBlank() ? null : plain,
                 text(node, "trackName"),
                 text(node, "artistName"),
+                optionalText(node, "albumName"),
                 node.path("duration").asLong(0)
         );
     }
@@ -299,6 +300,18 @@ public class LrcLibClient {
     private static String text(JsonNode node, String field) {
         JsonNode value = node.get(field);
         return value == null || value.isNull() ? "" : value.asText("");
+    }
+
+    /**
+     * Lee un campo opcional de texto normalizando vacíos y la cadena
+     * {@code "null"} (que LRCLIB devuelve en algunos álbumes) a {@code null}.
+     */
+    private static String optionalText(JsonNode node, String field) {
+        String value = text(node, field).trim();
+        if (value.isEmpty() || "null".equalsIgnoreCase(value)) {
+            return null;
+        }
+        return value;
     }
 
     static double similarity(String left, String right) {
