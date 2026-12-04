@@ -68,11 +68,24 @@ java -Dfile.encoding=UTF-8 -jar target/ZinnMusicPlayer-1.0-SNAPSHOT.jar
 ## Controles
 
 ### Menú principal
-- Escribe el nombre de una canción para buscar en la fuente activa (`YouTube Music` por defecto).
-- `local` — lista tu carpeta local de música (con paginación `[N]`/`[P]` y filtro `[B]`).
-- `local <texto>` — busca directamente en tu carpeta local.
-- `ajustes` — cambia la fuente predeterminada, configura la carpeta local o inicia el flujo OAuth2 opcional de YouTube.
-- `exit` — sale de la aplicación.
+| Tecla | Acción |
+| --- | --- |
+| `B` / `/` / `Enter` | Buscar una canción en la fuente activa |
+| `L` | Abrir la biblioteca local (paginada) |
+| `A` | Abrir `Ajustes` |
+| `?` / `H` | Mostrar u ocultar la ayuda de atajos |
+| `Q` / `ESC` | Salir de la aplicación |
+
+Los controles se muestran al abrir la app y se repliegan solos a los ~4,5 s; `?` los vuelve a mostrar. El buscador se dibuja dentro del mismo marco y se redibuja completo al redimensionar la ventana. También se aceptan las palabras `local`, `local <texto>`, `ajustes` y `exit`.
+
+### Ajustes
+`A` abre el panel donde puedes cambiar la fuente de búsqueda, iniciar sesión en YouTube (OAuth2), elegir la carpeta local, cambiar el tema visual y activar o desactivar los **bordes del marco**. Los bordes y el tema se guardan en `zinn-settings.properties`.
+
+### Resultados y biblioteca local
+- `↑` / `↓` mueven el cursor `▸`; `Enter` reproduce la pista seleccionada.
+- Escribe un número y pulsa `Enter` para saltar directamente a esa pista.
+- En la biblioteca local: `←` / `→` (o `P` / `N`) cambian de página y `F` o `/` abre el filtro rápido.
+- `0` / `ESC` / `Q` cancelan y vuelven al menú.
 
 ### Durante la reproducción
 | Tecla | Acción |
@@ -84,7 +97,18 @@ java -Dfile.encoding=UTF-8 -jar target/ZinnMusicPlayer-1.0-SNAPSHOT.jar
 | `+` / `=` / `]` | Adelantar letra 0.5 s |
 | `0` | Restablecer sincronización de letra (`0.0s`) |
 | `N` / `>` | Detener pista actual |
+| `?` / `H` | Mostrar u ocultar los controles |
 | `Q` / `ESC` | Volver al menú principal |
+
+Los controles del reproductor también se ocultan solos a los ~4,5 s.
+
+### Temas visuales
+En `Ajustes` puedes cambiar entre `Clásico Terminal` (respeta el fondo de tu terminal), `Medianoche`, `Grafito Cálido`, `Zinnia Naranja`, `Salvia Nocturna` y `Cobalto Puro`. La elección se guarda en `zinn-settings.properties`; el antiguo tema `oceano` migra automáticamente a `Grafito Cálido`.
+
+Los tres temas monocromáticos comparten un fondo carbón y un único color principal, con el verso actual resaltado en ese color y una variante más clara para el título y el estado de reproducción. Los temas existentes también se ajustaron para que los versos pasados sean más legibles y los próximos más suaves.
+
+### Pausa instrumental
+Durante una intro o pausa instrumental, la fila central de letras muestra `♫  ·  ·  ·` en el color de acento del tema.
 
 ---
 

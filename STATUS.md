@@ -9,9 +9,17 @@ Always test first, or provide instructions for testing in a terminal, and only u
 - Runtime logs are written to `zinn.log`, never to the TUI console.
 
 ## Current Milestone
-- **Unicode TUI Visual Architecture**: responsive rounded frames, a live progress bar, a 2+1+2 multi-line lyric view, and persistent TrueColor palettes with Medianoche as the default theme.
+- **TUI Visual Polish, Real OSC 11 Backgrounds & Interactive Navigation**: borderless/scalable layout, 6 built-in themes (including monochrome Zinnia Naranja / Salvia / Cobalto), arrow-key navigation across menus and search results, live resize redraw, and album metadata from LRCLIB.
 
 ## Recently Completed
+- TUI redesign and visual polish verified in Windows Terminal:
+  - Real terminal window backgrounds via `OSC 11` (`\033]11;#RRGGBB\007`) on TrueColor themes, automatically restored to the user's native background via `OSC 111` (`\033]111\007`) on exit (`exit`, `Ctrl+C`, `Ctrl+D`, shutdown hook) or when switching to `Clásico Terminal`. Fixed background resets after `…` truncation in `AnsiStyle.fitToWidth(..., theme)` so truncated rows leave no black patches.
+  - Expanded `ThemePalette` to 6 presets: `Medianoche`, `Clásico Terminal`, `Grafito Cálido`, and 3 new single-accent monochrome themes — **`Zinnia Naranja`** (`#FF6B2B`), **`Salvia Nocturna`** (`#4EC991`), and **`Cobalto Puro`** (`#4D9BFF`) — plus `accentLight()` and `ThemePalette.fromCoverColors(...)` ready for dynamic album palettes.
+  - Decoupled typographic hierarchy & clean playback screen: removed decorative emojis (using `♫ ♫ ♫` for instrumental passages, `▶ reproduciendo` in `accentLight`, `|| pausado` in `accent`), bold `accent` song title, compact `Artista — Álbum` subtitle (album extracted from LRCLIB `albumName`), light-accent progress bar with compact time formatting (`0:05`, `1:42`, `1:05:05`), symmetrical past/upcoming lyric colors framing the active bold verse (`›  ...  ‹`), fixed 7-row lyric grid preventing pre-first-line upward shift, and auto-hiding controls + `[?] Controles` hint after 4.5 s of inactivity (toggleable with `?`/`H`).
+  - Interactive navigation & responsive layout: arrow-key (`↑/↓`) selection with `▸` cursor across search results, paginated local browser, and `Ajustes`; hybrid main menu supporting both single-key shortcuts (`B`/`/`, `L`, `A`, `?`, `Q`) and typed commands (`local`, `ajustes`, `exit`, plus non-ASCII first characters and empty-Enter local listing); dynamic `localPageSize()` adapting to terminal height with live `Selección rápida` (up to 4 digits); in-frame search prompt with `WINCH` + size polling so resizing while searching never clips or duplicates the prompt; and fixed `BoxRenderer.normalizedLabel` (`strip()` instead of `trim()`) so ANSI sequences in top borders never leak.
+  - New persistent `Ajustes` options in `zinn-settings.properties`: `ui.theme`, `ui.borders` (optional borderless mode), `ui.section.labels` (toggle `LETRAS`/`CONTROLES` labels), and `ui.scale` (`compacta`/`media`/`amplia`).
+  - Fixed persistent pause state in `MusicPlayerManager`: `player.setPaused(false)` is now reset on `startPlayback`, `stop`, and `restartTrack`.
+  - Clean `Ctrl+C` (`SIGINT`) handling via `Terminal.Signal.INT` and raw-mode `CTRL_C`/`CTRL_D` across all views.
 - Added `LyricWindow` plus `LyricSynchronizer.getLyricWindow(position, radius)`: it applies the same `max(0, position + offsetMs)`, returns up to `radius` previous/next lines in chronological order, anticipates the upcoming lines before the first timestamp, and leaves `getLyricAtTime` unchanged. `MusicPlayerManager.getCurrentLyricWindow` exposes it to the TUI.
 - New `ThemePalette` with the immutable `medianoche` preset (`#0E2148`, `#483AA0`, `#7965C1`, `#E3D095`), a `clasico` preset that maps semantic tokens to ANSI 16 colors without RGB sequences, and an `oceano` alternative; `byId` falls back to Medianoche and `availableThemes`/`next` drive the selector.
 - New `AnsiStyle` measures visible columns while ignoring CSI sequences, treats emoji/CJK as double-width, and every truncation with `…` closes with `\033[0m`. New `BoxRenderer` renders `╭─╮│╰╯├┤` frames, aligned rows, `splitRow`, and a progress bar that is safe for `durationMs == 0` or `positionMs > durationMs`. Box width is responsive: `min(terminalWidth - 2, 92)`, degrading below 48 columns without wrapping.
@@ -75,7 +83,7 @@ Always test first, or provide instructions for testing in a terminal, and only u
 - Optional `yt-dlp` engine (search + direct resolution) with automatic fallback when YouTube blocks the integrated client, plus optional browser cookies via environment variable.
 - Local music source: configurable folder, recursive scan with accent-insensitive relevance matching, paginated browsing (15 per page), direct file paths, and filename-derived metadata for LRCLIB.
 - Playback controls: play/pause, ±10 s seek, restart, and stop back to the search menu.
-- Themed Unicode TUI: responsive rounded frames, live progress bar, 2+1+2 lyric context, and selectable Medianoche/Clásico/Océano palettes persisted across restarts.
+- Themed Unicode TUI: optional rounded frames, scalable layout (`compacta`/`media`/`amplia`), optional section labels, live progress bar, 2+1+2 lyric context with album metadata, arrow-key navigation (`↑/↓`), live resize redraw, real `OSC 11`/`111` backgrounds, and 6 selectable palettes (`Medianoche`, `Clásico Terminal`, `Grafito Cálido`, `Zinnia Naranja`, `Salvia Nocturna`, `Cobalto Puro`) persisted across restarts.
 - Synchronized lyric display fetched from LRCLIB, with automatic title/channel cleanup (including Spanish noise such as `Videoclip`, `Video Oficial`, `Cover`, `En Directo`, and wrapping quotes) and a scored search fallback for titles that differ slightly.
 - Per-track lyric sync offset (`-`/`[` delay, `+`/`=`/`]` advance, `0` reset) with a live indicator and persistence in the gitignored `zinn-offsets.properties`.
 - Selectable default search source (YouTube Music, YouTube videos, YouTube (yt-dlp), local, SoundCloud) with local persistence, plus a SoundCloud fallback offer when YouTube is blocked.
@@ -83,7 +91,7 @@ Always test first, or provide instructions for testing in a terminal, and only u
 - Runnable fat JAR built by `maven-shade-plugin` with merged service providers.
 
 ## Known Issues / In Progress
-- Theme selection is limited to the three built-in presets; there is no in-app color editor or external theme/asset loader yet, though the semantic `ThemePalette` interface is ready for that phase.
+- Theme selection currently covers 6 built-in presets; pixel-art album covers (`artworkUrl`) and per-album dynamic color extraction are designed in `plan.md` and queued as the next milestone.
 - `clasico` maps each semantic token to the nearest ANSI 16 color, so its exact look varies with the terminal's configured palette.
 - The paginated local browser, `[B]` re-filtering, and the new lyric status messages were verified at class/manager level but not yet through the interactive TUI.
 - The Spanish title cleanup was verified with metadata tests and a real LRCLIB lookup, but the YouTube result `Mercedes Sosa - Todo Cambia (Videoclip)` still needs the manual TUI check described in `plan.md`.
